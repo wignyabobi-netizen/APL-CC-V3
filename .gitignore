@@ -1,6 +1,10 @@
 node_modules/
 build/
 dist/
+dist-electron/
+release/
+playwright-report/
+test-results/
 coverage/
 .DS_Store
 *.log

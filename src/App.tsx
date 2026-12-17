@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import {
   AnimatePresence,
   MotionConfig,
@@ -7,6 +7,7 @@ import {
 } from 'motion/react';
 import { AlertCircle, AlertTriangle, CheckCircle2, Info } from 'lucide-react';
 import { StudioProvider, useStudio } from './context/StudioContext';
+import { getDesktopApi } from './types/desktop';
 import { TopBar } from './components/TopBar';
 import { Sidebar } from './components/Sidebar';
 import { FocusPopup } from './components/FocusPopup';
@@ -17,6 +18,9 @@ import { McpView } from './components/views/McpView';
 import { AgentMapView } from './components/views/AgentMapView';
 import { SettingsView } from './components/views/SettingsView';
 import { FreeLlmApiModal } from './components/modals/FreeLlmApiModal';
+import { CommandPaletteModal } from './components/modals/CommandPaletteModal';
+import { OnboardingDiagnosticsModal } from './components/modals/OnboardingDiagnosticsModal';
+import { AboutModal } from './components/modals/AboutModal';
 import { ConfirmModal } from './components/ui/ConfirmModal';
 import {
   EASE_SETTLE,
@@ -56,6 +60,15 @@ const StudioShell: React.FC = () => {
   const {
     t,
     activeTab,
+    setActiveTab,
+    toggleSidebarCollapsed,
+    startNewChatDraft,
+    activeConversationId,
+    exportConversationMarkdown,
+    commandPaletteOpen,
+    setCommandPaletteOpen,
+    setDiagnosticsModalOpen,
+    setAboutModalOpen,
     toastMessage,
     toastTone,
     toastKey,
@@ -65,6 +78,79 @@ const StudioShell: React.FC = () => {
   const activeToastStyle = TOAST_STYLE_BY_TONE[toastTone] || TOAST_STYLE_BY_TONE.success;
   const ToastIcon = activeToastStyle.Icon;
   const prefersReducedMotion = useReducedMotion();
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+      if (key === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen(!commandPaletteOpen);
+        return;
+      }
+      if (key === ',') {
+        e.preventDefault();
+        setActiveTab('settings');
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (key === 'n' && !isEditable && !e.shiftKey) {
+        e.preventDefault();
+        startNewChatDraft();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [commandPaletteOpen, setActiveTab, setCommandPaletteOpen, startNewChatDraft]);
+
+  useEffect(() => {
+    const desktop = getDesktopApi();
+    if (!desktop) return;
+    return desktop.onMenuAction((action) => {
+      switch (action) {
+        case 'new-chat':
+          startNewChatDraft();
+          break;
+        case 'command-palette':
+          setCommandPaletteOpen(true);
+          break;
+        case 'open-settings':
+          setActiveTab('settings');
+          break;
+        case 'open-diagnostics':
+          setDiagnosticsModalOpen(true);
+          break;
+        case 'open-about':
+        case 'check-updates':
+          setAboutModalOpen(true);
+          break;
+        case 'export-markdown':
+          if (activeConversationId) {
+            exportConversationMarkdown(activeConversationId);
+          }
+          break;
+        case 'toggle-sidebar':
+          toggleSidebarCollapsed();
+          break;
+      }
+    });
+  }, [
+    activeConversationId,
+    exportConversationMarkdown,
+    setAboutModalOpen,
+    setActiveTab,
+    setCommandPaletteOpen,
+    setDiagnosticsModalOpen,
+    startNewChatDraft,
+    toggleSidebarCollapsed,
+  ]);
 
   const renderActiveView = () => {
     switch (activeTab) {
@@ -115,6 +201,12 @@ const StudioShell: React.FC = () => {
       <FocusPopup />
 
       <FreeLlmApiModal />
+
+      <CommandPaletteModal />
+
+      <OnboardingDiagnosticsModal />
+
+      <AboutModal />
 
       <ConfirmModal
         isOpen={Boolean(confirmDialog)}

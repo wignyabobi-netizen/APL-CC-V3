@@ -12,11 +12,23 @@ const {
   BRIDGE_TOKEN,
 } = require('./bridge.js');
 
-test('isAllowedOrigin permits app origins and blocks untrusted third-party sites', () => {
+test('isAllowedOrigin permits explicit local/desktop origins and blocks wildcard cloud subdomains by default', () => {
   assert.equal(isAllowedOrigin('http://localhost:3000'), true);
-  assert.equal(isAllowedOrigin('https://ais-dev-example.asia-southeast1.run.app'), true);
+  assert.equal(isAllowedOrigin('http://127.0.0.1:4173'), true);
+  assert.equal(isAllowedOrigin('app://apl-cc'), true);
+  assert.equal(isAllowedOrigin('https://ais-dev-example.asia-southeast1.run.app'), false);
   assert.equal(isAllowedOrigin('https://evil-attacker.example.com'), false);
   assert.equal(isAllowedOrigin('null'), false);
+
+  const prev = process.env.ALLOWED_ORIGINS;
+  process.env.ALLOWED_ORIGINS = 'https://ais-dev-example.asia-southeast1.run.app';
+  try {
+    assert.equal(isAllowedOrigin('https://ais-dev-example.asia-southeast1.run.app'), true);
+    assert.equal(isAllowedOrigin('https://other-attacker.asia-southeast1.run.app'), false);
+  } finally {
+    if (prev === undefined) delete process.env.ALLOWED_ORIGINS;
+    else process.env.ALLOWED_ORIGINS = prev;
+  }
 });
 
 test('resolveSafeSubpath prevents path traversal and invalid identifiers', () => {

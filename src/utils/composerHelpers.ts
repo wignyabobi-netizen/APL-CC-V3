@@ -163,3 +163,53 @@ export function clampSelectionRange(
       : 'none';
   return { start: nextStart, end: nextEnd, direction: nextDirection };
 }
+
+export const COMPOSER_DRAFTS_STORAGE_KEY = 'apl_cc_composer_drafts_v1';
+export const MAX_PERSISTED_DRAFTS = 100;
+export const MAX_SINGLE_DRAFT_CHARS = 200_000;
+
+export function loadPersistedComposerDrafts(
+  storage?: Pick<Storage, 'getItem'> | null
+): ComposerDraftMap {
+  if (!storage) return {};
+  try {
+    const raw = storage.getItem(COMPOSER_DRAFTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: ComposerDraftMap = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (count >= MAX_PERSISTED_DRAFTS) break;
+      if (typeof k === 'string' && k.length > 0 && k.length <= 200 && typeof v === 'string' && v.length > 0) {
+        out[k] = v.length > MAX_SINGLE_DRAFT_CHARS ? v.slice(0, MAX_SINGLE_DRAFT_CHARS) : v;
+        count += 1;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function savePersistedComposerDrafts(
+  storage: Pick<Storage, 'setItem' | 'removeItem'> | null | undefined,
+  drafts: ComposerDraftMap
+): boolean {
+  if (!storage) return false;
+  try {
+    const entries = Object.entries(drafts)
+      .filter(([, v]) => typeof v === 'string' && v.length > 0)
+      .slice(-MAX_PERSISTED_DRAFTS)
+      .map(([k, v]) => [k, v.length > MAX_SINGLE_DRAFT_CHARS ? v.slice(0, MAX_SINGLE_DRAFT_CHARS) : v]);
+    if (entries.length === 0) {
+      storage.removeItem(COMPOSER_DRAFTS_STORAGE_KEY);
+      return true;
+    }
+    storage.setItem(COMPOSER_DRAFTS_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
+    return true;
+  } catch {
+    return false;
+  }
+}
+

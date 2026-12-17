@@ -13,9 +13,12 @@ import {
 } from '../data/mockStudioData';
 import {
   AgentMapDocument,
+  AgentMapSaveStatus,
   AppLanguage,
   BridgeCapabilities,
+  BridgeDiagnosticsReport,
   BridgeStatus,
+  ChatAttachmentMeta,
   ChatMessage,
   ClaudeRuntimeStatus,
   CliModelDiscoveryState,
@@ -53,8 +56,37 @@ import {
 } from '../i18n';
 import {
   ComposerDraftMap,
+  loadPersistedComposerDrafts,
+  savePersistedComposerDrafts,
   setComposerDraftValue,
 } from '../utils/composerHelpers';
+import {
+  clearPersistedSecrets,
+  extractLegacySecrets,
+  getSecretStorageMode,
+  loadPersistedSecret,
+  savePersistedSecret,
+  stripSecretsFromSettings,
+  type SecretStorageMode,
+} from '../utils/secretStorage';
+import {
+  applyRemoteAgentMapDocument,
+  beginAgentMapFlush,
+  completeAgentMapFlushConflict,
+  completeAgentMapFlushFailure,
+  completeAgentMapFlushSuccess,
+  createInitialAgentMapSyncState,
+  markLocalAgentMapEdit,
+  shouldScheduleFollowUpFlush,
+  type AgentMapSyncState,
+} from '../utils/agentMapSync';
+import {
+  buildStudioBackupBundle,
+  formatConversationAsMarkdown,
+  parseStudioBackupBundle,
+  triggerTextDownload,
+} from '../utils/backupHelpers';
+import { getDesktopApi } from '../types/desktop';
 import {
   agentNodeId,
   buildMultiAgentClipboardBundle,
@@ -92,6 +124,16 @@ const STORAGE_KEY_ACTIVE_CONV = 'claude_code_active_conv_v2';
 const STORAGE_KEY_AGENTS = 'claude_code_custom_agents_v2';
 const STORAGE_KEY_SIDEBAR_COLLAPSED = 'apl_cc_sidebar_collapsed_v1';
 const STORAGE_KEY_AGENT_MAP = 'apl_cc_agent_map_local_v1';
+const STORAGE_KEY_AGENT_MAP_DIRTY = 'apl_cc_agent_map_dirty_v1';
+const STORAGE_KEY_ONBOARDING_DONE = 'apl_cc_onboarding_done_v1';
+
+function loadInitialAgentMapDirty(): boolean {
+  try {
+    return window.localStorage.getItem(STORAGE_KEY_AGENT_MAP_DIRTY) === '1';
+  } catch {
+    return false;
+  }
+}
 
 const DEFAULT_AGENT_MAP_DOC: AgentMapDocument = {
   schemaVersion: 1,
@@ -178,18 +220,29 @@ function loadInitialActiveConversationId(list: ConversationSession[]): string | 
   }
 }
 
-function loadInitialSettings(): StudioSettings {
+function loadInitialSettings(): {
+  settings: StudioSettings;
+  legacySecrets: { bridgeToken: string; freeLlmApiKey: string; hadLegacySecrets: boolean };
+} {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY_SETTINGS);
-    if (!raw) return DEFAULT_SETTINGS;
+    if (!raw) {
+      return {
+        settings: DEFAULT_SETTINGS,
+        legacySecrets: { bridgeToken: '', freeLlmApiKey: '', hadLegacySecrets: false },
+      };
+    }
     const parsed = JSON.parse(raw) as Partial<StudioSettings>;
-    return {
+    const legacySecrets = extractLegacySecrets(parsed);
+    const merged: StudioSettings = {
       ...DEFAULT_SETTINGS,
       ...parsed,
       localBridgeUrl: parsed.localBridgeUrl || DEFAULT_SETTINGS.localBridgeUrl,
-      bridgeToken: typeof parsed.bridgeToken === 'string' ? parsed.bridgeToken : '',
+      // Keep any migrated legacy secret in React memory for the active session only;
+      // the scrubbed settings object is written back without plaintext secrets.
+      bridgeToken: legacySecrets.bridgeToken,
       freeLlmApiUrl: parsed.freeLlmApiUrl || DEFAULT_SETTINGS.freeLlmApiUrl,
-      freeLlmApiKey: typeof parsed.freeLlmApiKey === 'string' ? parsed.freeLlmApiKey : '',
+      freeLlmApiKey: legacySecrets.freeLlmApiKey,
       freeLlmAppPath: typeof parsed.freeLlmAppPath === 'string' ? parsed.freeLlmAppPath : '',
       primaryModel: typeof parsed.primaryModel === 'string' ? parsed.primaryModel : '',
       customWorkspacePath:
@@ -206,8 +259,22 @@ function loadInitialSettings(): StudioSettings {
           : DEFAULT_SETTINGS.permissionRules.deny,
       },
     };
+    if (legacySecrets.hadLegacySecrets) {
+      try {
+        window.localStorage.setItem(
+          STORAGE_KEY_SETTINGS,
+          JSON.stringify(stripSecretsFromSettings(merged))
+        );
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    return { settings: merged, legacySecrets };
   } catch {
-    return DEFAULT_SETTINGS;
+    return {
+      settings: DEFAULT_SETTINGS,
+      legacySecrets: { bridgeToken: '', freeLlmApiKey: '', hadLegacySecrets: false },
+    };
   }
 }
 
@@ -289,11 +356,21 @@ export interface StudioContextValue {
   sendPromptToClaude: (
     convId: string,
     prompt: string,
-    options?: { overrideConv?: ConversationSession }
-  ) => Promise<void>;
+    options?: {
+      overrideConv?: ConversationSession;
+      displayContent?: string;
+      attachments?: ChatAttachmentMeta[];
+      replaceErrorMessageId?: string;
+    }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  retryFailedMessage: (convId: string, errorMessageId: string) => Promise<{ ok: boolean; error?: string }>;
   submitDraftPrompt: (
     prompt: string,
-    options?: { requestedAgentName?: string | null }
+    options?: {
+      requestedAgentName?: string | null;
+      displayContent?: string;
+      attachments?: ChatAttachmentMeta[];
+    }
   ) => Promise<{ ok: boolean; error?: string; conversation?: ConversationSession }>;
   stopActiveRun: (convId: string) => Promise<void>;
   respondToPermission: (convId: string, requestId: string, allow: boolean) => Promise<void>;
@@ -309,6 +386,7 @@ export interface StudioContextValue {
   // Shared Agent Graph Editor state & actions
   agentMapDoc: AgentMapDocument;
   agentMapSyncing: boolean;
+  agentMapSaveStatus: AgentMapSaveStatus;
   agentMapError: string | null;
   agentMapConflict: AgentMapDocument | null;
   agentMapCanUndo: boolean;
@@ -325,7 +403,7 @@ export interface StudioContextValue {
       agentsBeforeSnapshot?: CustomAgentProfile[];
     }
   ) => Promise<void>;
-  saveAgentMapExplicit: () => Promise<void>;
+  saveAgentMapExplicit: () => Promise<boolean>;
   attachAgentToWorkspace: (
     sessionId: string,
     agentId: string,
@@ -378,9 +456,27 @@ export interface StudioContextValue {
   claudeCliAvailable: boolean;
   claudeCliVersion: string | null;
   claudeCliError: string | null;
+  claudeCliPath: string | null;
+  claudeCliAuthConfigured: boolean | null;
   bridgeCapabilities: BridgeCapabilities | null;
   lastBridgeCheckAt: string | null;
+  diagnosticsReport: BridgeDiagnosticsReport | null;
+  diagnosticsLoading: boolean;
+  refreshDiagnostics: () => Promise<BridgeDiagnosticsReport | null>;
+  downloadRedactedLogs: () => Promise<boolean>;
+  secretStorageMode: SecretStorageMode;
   testLocalBridge: (urlOverride?: string, tokenOverride?: string) => Promise<boolean>;
+  // Desktop Modals & Data Management
+  commandPaletteOpen: boolean;
+  setCommandPaletteOpen: (open: boolean) => void;
+  diagnosticsModalOpen: boolean;
+  setDiagnosticsModalOpen: (open: boolean) => void;
+  aboutModalOpen: boolean;
+  setAboutModalOpen: (open: boolean) => void;
+  dismissOnboarding: () => void;
+  exportBackupJson: (settingsOnly?: boolean) => void;
+  importBackupJson: (rawJson: string) => { ok: boolean; error?: string };
+  exportConversationMarkdown: (convId?: string | null) => void;
   // FreeLLMAPI Gateway Compatibility Evaluation + Live Status + Desktop Launcher
   providerCompatibility: ProviderCompatibility;
   providerCheckState: AsyncButtonState;
@@ -512,6 +608,9 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
   // Shared Agent Map Document & Real Undo/Redo Stacks
   const [agentMapDoc, setAgentMapDoc] = useState<AgentMapDocument>(loadInitialAgentMap);
   const [agentMapSyncing, setAgentMapSyncing] = useState(false);
+  const [agentMapSaveStatus, setAgentMapSaveStatus] = useState<AgentMapSaveStatus>(() =>
+    loadInitialAgentMapDirty() ? 'pending-sync' : 'saved'
+  );
   const [agentMapError, setAgentMapError] = useState<string | null>(null);
   const [agentMapConflict, setAgentMapConflict] = useState<AgentMapDocument | null>(null);
   const [agentMapUndoStack, setAgentMapUndoStack] = useState<
@@ -537,13 +636,41 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
   customAgentsRef.current = customAgents;
   const agentMapDocRef = useRef<AgentMapDocument>(agentMapDoc);
   agentMapDocRef.current = agentMapDoc;
+  const agentMapSyncRef = useRef<AgentMapSyncState>(
+    createInitialAgentMapSyncState(agentMapDoc.version, loadInitialAgentMapDirty())
+  );
+  const agentMapForcePendingRef = useRef(false);
   const inspectorTargetRef = useRef<RightInspectorTarget>(inspectorTarget);
   inspectorTargetRef.current = inspectorTarget;
-  const agentMapSaveSeqRef = useRef(0);
   const deletedConversationIdsRef = useRef<Set<string>>(new Set());
   const sendAbortControllersRef = useRef<Map<string, AbortController>>(new Map());
-  const composerDraftsRef = useRef<ComposerDraftMap>({});
+  const inFlightSendKeysRef = useRef<Set<string>>(new Set());
+  const composerDraftsRef = useRef<ComposerDraftMap>(
+    loadPersistedComposerDrafts(typeof window !== 'undefined' ? window.localStorage : null)
+  );
   const composerDraftListenersRef = useRef<Set<() => void>>(new Set());
+  const draftPersistTimerRef = useRef<number | null>(null);
+
+  const flushComposerDraftsToStorage = useCallback(() => {
+    if (draftPersistTimerRef.current !== null) {
+      window.clearTimeout(draftPersistTimerRef.current);
+      draftPersistTimerRef.current = null;
+    }
+    if (typeof window !== 'undefined') {
+      savePersistedComposerDrafts(window.localStorage, composerDraftsRef.current);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onBeforeUnload = () => {
+      flushComposerDraftsToStorage();
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      flushComposerDraftsToStorage();
+    };
+  }, [flushComposerDraftsToStorage]);
 
   const subscribeComposerDrafts = useCallback((listener: () => void) => {
     composerDraftListenersRef.current.add(listener);
@@ -554,12 +681,25 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const getComposerDraftsSnapshot = useCallback(() => composerDraftsRef.current, []);
 
-  const setComposerDraft = useCallback((sessionKey: string, value: string) => {
-    const next = setComposerDraftValue(composerDraftsRef.current, sessionKey, value);
-    if (next === composerDraftsRef.current) return;
-    composerDraftsRef.current = next;
-    composerDraftListenersRef.current.forEach((listener) => listener());
-  }, []);
+  const setComposerDraft = useCallback(
+    (sessionKey: string, value: string) => {
+      const next = setComposerDraftValue(composerDraftsRef.current, sessionKey, value);
+      if (next === composerDraftsRef.current) return;
+      composerDraftsRef.current = next;
+      composerDraftListenersRef.current.forEach((listener) => listener());
+      if (value.length === 0) {
+        flushComposerDraftsToStorage();
+      } else {
+        if (draftPersistTimerRef.current !== null) {
+          window.clearTimeout(draftPersistTimerRef.current);
+        }
+        draftPersistTimerRef.current = window.setTimeout(() => {
+          flushComposerDraftsToStorage();
+        }, 220);
+      }
+    },
+    [flushComposerDraftsToStorage]
+  );
   const commitAgentMapChangeRef = useRef<
     | ((
         updater: (prev: AgentMapDocument) => AgentMapDocument,
@@ -573,10 +713,16 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
     | null
   >(null);
 
-  const [settings, setSettings] = useState<StudioSettings>(loadInitialSettings);
+  const [initialSettingsBundle] = useState(loadInitialSettings);
+  const [settings, setSettings] = useState<StudioSettings>(initialSettingsBundle.settings);
+  const settingsRef = useRef<StudioSettings>(settings);
+  settingsRef.current = settings;
+  const secretStorageMode: SecretStorageMode = getSecretStorageMode();
 
   // Local Bridge & Claude CLI State
   const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus>('untested');
+  const bridgeStatusRef = useRef<BridgeStatus>(bridgeStatus);
+  bridgeStatusRef.current = bridgeStatus;
   const [bridgeAuthError, setBridgeAuthError] = useState(false);
   const [bridgeCheckState, setBridgeCheckState] =
     useState<AsyncButtonState>('idle');
@@ -584,9 +730,25 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
   const [claudeCliAvailable, setClaudeCliAvailable] = useState(false);
   const [claudeCliVersion, setClaudeCliVersion] = useState<string | null>(null);
   const [claudeCliError, setClaudeCliError] = useState<string | null>(null);
+  const [claudeCliPath, setClaudeCliPath] = useState<string | null>(null);
+  const [claudeCliAuthConfigured, setClaudeCliAuthConfigured] = useState<boolean | null>(null);
   const [bridgeCapabilities, setBridgeCapabilities] =
     useState<BridgeCapabilities | null>(null);
   const [lastBridgeCheckAt, setLastBridgeCheckAt] = useState<string | null>(null);
+  const [diagnosticsReport, setDiagnosticsReport] = useState<BridgeDiagnosticsReport | null>(null);
+  const [diagnosticsLoading, setDiagnosticsLoading] = useState(false);
+
+  // Desktop Modals
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [diagnosticsModalOpen, setDiagnosticsModalOpen] = useState<boolean>(() => {
+    try {
+      const desktop = getDesktopApi();
+      return Boolean(desktop && window.localStorage.getItem(STORAGE_KEY_ONBOARDING_DONE) !== '1');
+    } catch {
+      return false;
+    }
+  });
+  const [aboutModalOpen, setAboutModalOpen] = useState(false);
 
   // Real CLI Model Discovery State (never uses fake/static lists)
   const [cliModelState, setCliModelState] = useState<CliModelDiscoveryState>({
@@ -606,7 +768,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
   // FreeLLMAPI Provider Compatibility State & Live Desktop Status
   const [providerCompatibility, setProviderCompatibility] =
     useState<ProviderCompatibility>(() =>
-      loadInitialSettings().freeLlmApiKey.trim() ? 'untested' : 'unconfigured'
+      initialSettingsBundle.settings.freeLlmApiKey.trim() ? 'untested' : 'unconfigured'
     );
   const [providerCheckState, setProviderCheckState] =
     useState<AsyncButtonState>('idle');
@@ -616,7 +778,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
   const [freeLlmModalOpen, setFreeLlmModalOpen] = useState(false);
   const [freeLlmGatewayStatus, setFreeLlmGatewayStatus] = useState<FreeLlmGatewayStatus>(() => ({
     gatewayConnected: false,
-    endpoint: loadInitialSettings().freeLlmApiUrl,
+    endpoint: initialSettingsBundle.settings.freeLlmApiUrl,
     httpStatus: null,
     protocolValid: false,
     detectedAppPath: null,
@@ -834,11 +996,55 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
 
   useEffect(() => {
     try {
-      window.localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(settings));
+      // Never write bridgeToken or freeLlmApiKey plaintext to localStorage
+      window.localStorage.setItem(
+        STORAGE_KEY_SETTINGS,
+        JSON.stringify(stripSecretsFromSettings(settings))
+      );
     } catch {
       // Ignore
     }
   }, [settings]);
+
+  // Hydrate secrets & managed Bridge endpoint when running inside Electron desktop shell
+  useEffect(() => {
+    const desktop = getDesktopApi();
+    if (!desktop) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const [bridgeInfo, managedToken, storedBridgeToken, storedFreeLlmKey] = await Promise.all([
+          desktop.bridge.getInfo().catch(() => null),
+          desktop.bridge.getToken().catch(() => null),
+          loadPersistedSecret('bridgeToken'),
+          loadPersistedSecret('freeLlmApiKey'),
+        ]);
+        if (cancelled) return;
+        const legacy = initialSettingsBundle.legacySecrets;
+        const resolvedBridgeToken = managedToken || storedBridgeToken || legacy.bridgeToken || '';
+        const resolvedFreeLlmKey = storedFreeLlmKey || legacy.freeLlmApiKey || '';
+
+        if (legacy.freeLlmApiKey && !storedFreeLlmKey) {
+          void savePersistedSecret('freeLlmApiKey', legacy.freeLlmApiKey);
+        }
+        if (legacy.bridgeToken && !storedBridgeToken && !managedToken) {
+          void savePersistedSecret('bridgeToken', legacy.bridgeToken);
+        }
+
+        setSettings((prev) => ({
+          ...prev,
+          ...(bridgeInfo?.url ? { localBridgeUrl: bridgeInfo.url } : {}),
+          bridgeToken: resolvedBridgeToken,
+          freeLlmApiKey: resolvedFreeLlmKey,
+        }));
+      } catch {
+        // Ignore hydration error
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [initialSettingsBundle.legacySecrets]);
 
   useEffect(() => {
     if (!settings.freeLlmApiKey.trim()) {
@@ -905,6 +1111,8 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
         freeLlmAppPath: (next.freeLlmAppPath || '').trim(),
       };
       setSettings(normalized);
+      void savePersistedSecret('bridgeToken', normalized.bridgeToken);
+      void savePersistedSecret('freeLlmApiKey', normalized.freeLlmApiKey.trim());
       showToast(t.toasts.settingsSaved);
     },
     [showToast, t.toasts.settingsSaved]
@@ -912,6 +1120,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const resetSettings = useCallback(() => {
     setSettings(DEFAULT_SETTINGS);
+    void clearPersistedSecrets();
     setBridgeStatus('untested');
     setBridgeAuthError(false);
     setBridgeCheckState('idle');
@@ -919,6 +1128,8 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
     setClaudeCliAvailable(false);
     setClaudeCliVersion(null);
     setClaudeCliError(null);
+    setClaudeCliPath(null);
+    setClaudeCliAuthConfigured(null);
     setBridgeCapabilities(null);
     setLastBridgeCheckAt(null);
     setProviderCompatibility('unconfigured');
@@ -1330,6 +1541,8 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
           claudeAvailable?: boolean;
           claudeVersion?: string | null;
           claudeError?: string | null;
+          claudeExecutablePath?: string | null;
+          claudeAuth?: { configured?: boolean; method?: string };
           capabilities?: BridgeCapabilities;
         };
 
@@ -1341,6 +1554,12 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
         setClaudeCliAvailable(cliOk);
         setClaudeCliVersion(data.claudeVersion || null);
         setClaudeCliError(data.claudeError || null);
+        setClaudeCliPath(data.claudeExecutablePath || null);
+        setClaudeCliAuthConfigured(
+          data.claudeAuth && typeof data.claudeAuth.configured === 'boolean'
+            ? data.claudeAuth.configured
+            : null
+        );
         setBridgeCapabilities(data.capabilities || null);
 
         setConversations((prev) =>
@@ -1488,20 +1707,135 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
     tf,
   ]);
 
-  // Agent Map (.claude/agent-map.json) Load / Commit / Conflict / Undo
-  useEffect(() => {
+  // Agent Map (.claude/agent-map.json) Load / Commit / Serialized Queue / Conflict / Undo
+  const writeAgentMapLocalCache = useCallback((doc: AgentMapDocument, dirty: boolean) => {
     try {
-      window.localStorage.setItem(STORAGE_KEY_AGENT_MAP, JSON.stringify(agentMapDoc));
+      window.localStorage.setItem(STORAGE_KEY_AGENT_MAP, JSON.stringify(doc));
+      window.localStorage.setItem(STORAGE_KEY_AGENT_MAP_DIRTY, dirty ? '1' : '0');
     } catch {
       // ignore
     }
-  }, [agentMapDoc]);
+  }, []);
+
+  const updateAgentMapSyncState = useCallback(
+    (next: AgentMapSyncState) => {
+      agentMapSyncRef.current = next;
+      setAgentMapSaveStatus(next.status);
+      setAgentMapSyncing(next.inFlight);
+      writeAgentMapLocalCache(agentMapDocRef.current, next.dirty);
+    },
+    [writeAgentMapLocalCache]
+  );
+
+  const flushAgentMapQueue = useCallback(
+    async (forceOverride = false): Promise<boolean> => {
+      if (forceOverride) {
+        agentMapForcePendingRef.current = true;
+      }
+      if (bridgeStatusRef.current !== 'connected') {
+        if (agentMapSyncRef.current.dirty && agentMapSyncRef.current.status !== 'conflict') {
+          updateAgentMapSyncState({
+            ...agentMapSyncRef.current,
+            status: 'pending-sync',
+            inFlight: false,
+          });
+        }
+        return false;
+      }
+
+      const useForce = agentMapForcePendingRef.current;
+      const started = beginAgentMapFlush(agentMapSyncRef.current, useForce);
+      if (!started) {
+        return agentMapSyncRef.current.status === 'saved';
+      }
+      agentMapForcePendingRef.current = false;
+      updateAgentMapSyncState(started.state);
+
+      const docSnapshot = agentMapDocRef.current;
+      try {
+        const res = await bridgeFetch('/agent-map', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            cwd: effectiveWorkspacePath !== '.' ? effectiveWorkspacePath : undefined,
+            expectedVersion: started.expectedVersion,
+            force: useForce,
+            document: docSnapshot,
+          }),
+        });
+
+        if (res.status === 409) {
+          const conflictBody = (await res.json().catch(() => ({}))) as {
+            diskDocument?: AgentMapDocument;
+          };
+          const diskVersion = conflictBody.diskDocument?.version ?? started.state.serverVersion;
+          updateAgentMapSyncState(
+            completeAgentMapFlushConflict(agentMapSyncRef.current, diskVersion)
+          );
+          if (conflictBody.diskDocument) {
+            setAgentMapConflict(conflictBody.diskDocument);
+          }
+          setAgentMapError('AGENT_MAP_CONFLICT');
+          return false;
+        }
+
+        if (!res.ok) {
+          const errMsg = `HTTP ${res.status}`;
+          updateAgentMapSyncState(
+            completeAgentMapFlushFailure(agentMapSyncRef.current, errMsg, false)
+          );
+          setAgentMapError(errMsg);
+          return false;
+        }
+
+        const saved = (await res.json()) as { document?: AgentMapDocument };
+        const newVersion = saved.document?.version ?? (started.state.serverVersion + 1);
+        const completed = completeAgentMapFlushSuccess(
+          agentMapSyncRef.current,
+          started.flushedRevision,
+          newVersion
+        );
+        // Only overwrite the active in-memory doc if no newer local edit happened while in flight
+        if (saved.document && !completed.dirty) {
+          agentMapDocRef.current = saved.document;
+          setAgentMapDoc(saved.document);
+        } else if (saved.document) {
+          agentMapDocRef.current = { ...agentMapDocRef.current, version: newVersion };
+        }
+        setAgentMapConflict(null);
+        setAgentMapError(null);
+        updateAgentMapSyncState(completed);
+
+        if (shouldScheduleFollowUpFlush(completed) && bridgeStatusRef.current === 'connected') {
+          return await flushAgentMapQueue(agentMapForcePendingRef.current);
+        }
+        return !completed.dirty && completed.status === 'saved';
+      } catch (err) {
+        const offline = bridgeStatusRef.current !== 'connected' || !navigator.onLine;
+        const msg = err instanceof Error ? err.message : tRef.current.runtime.agentMapSyncFailed;
+        updateAgentMapSyncState(
+          completeAgentMapFlushFailure(agentMapSyncRef.current, msg, offline)
+        );
+        setAgentMapError(offline ? null : msg);
+        return false;
+      }
+    },
+    [bridgeFetch, effectiveWorkspacePath, updateAgentMapSyncState]
+  );
+
+  const persistAgentMapToBridge = useCallback(
+    async (_docToSave: AgentMapDocument, force = false): Promise<boolean> => {
+      return await flushAgentMapQueue(force);
+    },
+    [flushAgentMapQueue]
+  );
 
   const refreshAgentMap = useCallback(async () => {
     if (bridgeStatus !== 'connected') {
       setAgentMapError(null);
       return;
     }
+    if (agentMapSyncRef.current.inFlight) return;
     setAgentMapSyncing(true);
     setAgentMapError(null);
     try {
@@ -1515,70 +1849,36 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
         document?: AgentMapDocument;
       };
       if (data.document) {
-        const curr = agentMapDocRef.current;
-        const hasUnsavedLocalUiEdits =
-          curr.updatedBy === 'ui' &&
-          (curr.version > 0 ||
-            Object.keys(curr.nodes).length > 0 ||
-            curr.connections.length > 0 ||
-            (curr.workspaces ? Object.keys(curr.workspaces).length > 0 : false));
-
-        if (data.document.version > curr.version) {
-          if (hasUnsavedLocalUiEdits && data.document.updatedBy !== 'init') {
+        const sync = agentMapSyncRef.current;
+        if (data.document.version > sync.serverVersion) {
+          if (sync.dirty && data.document.updatedBy !== 'init') {
+            updateAgentMapSyncState(
+              completeAgentMapFlushConflict(sync, data.document.version)
+            );
             setAgentMapConflict(data.document);
           } else {
-            agentMapSaveSeqRef.current += 1;
             agentMapDocRef.current = data.document;
             setAgentMapDoc(data.document);
+            setAgentMapConflict(null);
+            updateAgentMapSyncState(
+              applyRemoteAgentMapDocument(sync, data.document.version)
+            );
           }
+        } else if (sync.dirty) {
+          // Server is at or behind our known version — flush queued local edits cleanly
+          void flushAgentMapQueue(false);
+        } else {
+          updateAgentMapSyncState(
+            applyRemoteAgentMapDocument(sync, data.document.version)
+          );
         }
       }
     } catch (err) {
       setAgentMapError(err instanceof Error ? err.message : tRef.current.runtime.agentMapSyncFailed);
     } finally {
-      setAgentMapSyncing(false);
+      setAgentMapSyncing(agentMapSyncRef.current.inFlight);
     }
-  }, [bridgeFetch, bridgeStatus, cwdParam]);
-
-  const persistAgentMapToBridge = useCallback(
-    async (docToSave: AgentMapDocument, force = false) => {
-      if (bridgeStatus !== 'connected') return;
-      const seq = ++agentMapSaveSeqRef.current;
-      try {
-        const res = await bridgeFetch('/agent-map', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            cwd: effectiveWorkspacePath !== '.' ? effectiveWorkspacePath : undefined,
-            expectedVersion: force ? undefined : docToSave.version,
-            force,
-            document: docToSave,
-          }),
-        });
-        if (seq !== agentMapSaveSeqRef.current) return;
-        if (res.status === 409) {
-          const conflictBody = (await res.json().catch(() => ({}))) as {
-            diskDocument?: AgentMapDocument;
-          };
-          if (conflictBody.diskDocument) {
-            setAgentMapConflict(conflictBody.diskDocument);
-          }
-          return;
-        }
-        if (res.ok) {
-          const saved = (await res.json()) as { document?: AgentMapDocument };
-          if (saved.document && seq === agentMapSaveSeqRef.current) {
-            agentMapDocRef.current = saved.document;
-            setAgentMapDoc(saved.document);
-            setAgentMapConflict(null);
-          }
-        }
-      } catch {
-        // local copy preserved
-      }
-    },
-    [bridgeFetch, bridgeStatus, effectiveWorkspacePath]
-  );
+  }, [bridgeFetch, bridgeStatus, cwdParam, flushAgentMapQueue, updateAgentMapSyncState]);
 
   const commitAgentMapChange = useCallback(
     async (
@@ -1622,42 +1922,54 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
       };
       agentMapDocRef.current = nextDoc;
       setAgentMapDoc(nextDoc);
-      try {
-        window.localStorage.setItem(STORAGE_KEY_AGENT_MAP, JSON.stringify(nextDoc));
-      } catch {
-        // ignore
-      }
-      await persistAgentMapToBridge(nextDoc, Boolean(options.force));
+      updateAgentMapSyncState(markLocalAgentMapEdit(agentMapSyncRef.current));
+      await flushAgentMapQueue(Boolean(options.force));
     },
-    [persistAgentMapToBridge]
+    [flushAgentMapQueue, updateAgentMapSyncState]
   );
   commitAgentMapChangeRef.current = commitAgentMapChange;
 
-  const saveAgentMapExplicit = useCallback(async () => {
-    const currentDoc = agentMapDocRef.current;
-    try {
-      window.localStorage.setItem(STORAGE_KEY_AGENT_MAP, JSON.stringify(currentDoc));
-    } catch {
-      // ignore
+  const saveAgentMapExplicit = useCallback(async (): Promise<boolean> => {
+    writeAgentMapLocalCache(agentMapDocRef.current, true);
+    if (!agentMapSyncRef.current.dirty) {
+      agentMapSyncRef.current = markLocalAgentMapEdit(agentMapSyncRef.current);
     }
-    await persistAgentMapToBridge(currentDoc, false);
-    showToast(t.toasts.graphSaved);
-  }, [persistAgentMapToBridge, showToast, t.toasts.graphSaved]);
+    const savedOnServer = await flushAgentMapQueue(false);
+    if (savedOnServer) {
+      showToast(t.toasts.graphSaved, 'success');
+      return true;
+    }
+    if (bridgeStatusRef.current !== 'connected') {
+      showToast(t.toasts.graphSavedLocalPending || t.toasts.graphSaved, 'info');
+    } else if (agentMapSyncRef.current.status === 'conflict') {
+      showToast(t.toasts.graphConflict || 'Konflik versi Agent Map.', 'warning');
+    } else {
+      showToast(t.toasts.graphSaveFailed || 'Gagal menyimpan Agent Map ke Bridge.', 'error');
+    }
+    return false;
+  }, [flushAgentMapQueue, showToast, t.toasts, writeAgentMapLocalCache]);
 
   const resolveAgentMapConflict = useCallback(
     async (mode: 'reload' | 'overwrite') => {
       if (mode === 'reload' && agentMapConflict) {
-        agentMapSaveSeqRef.current += 1;
         agentMapDocRef.current = agentMapConflict;
         setAgentMapDoc(agentMapConflict);
         setAgentMapConflict(null);
+        setAgentMapError(null);
+        updateAgentMapSyncState(
+          applyRemoteAgentMapDocument(agentMapSyncRef.current, agentMapConflict.version)
+        );
         return;
       }
       if (mode === 'overwrite') {
-        await persistAgentMapToBridge(agentMapDocRef.current, true);
+        agentMapSyncRef.current = markLocalAgentMapEdit({
+          ...agentMapSyncRef.current,
+          status: 'pending-sync',
+        });
+        await flushAgentMapQueue(true);
       }
     },
-    [agentMapConflict, persistAgentMapToBridge]
+    [agentMapConflict, flushAgentMapQueue, updateAgentMapSyncState]
   );
 
   const undoAgentMap = useCallback(async () => {
@@ -1681,14 +1993,14 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
     setAgentMapDoc(prevSnapshot.doc);
     setCustomAgents(prevSnapshot.agents);
     try {
-      window.localStorage.setItem(STORAGE_KEY_AGENT_MAP, JSON.stringify(prevSnapshot.doc));
       window.localStorage.setItem(STORAGE_KEY_AGENTS, JSON.stringify(prevSnapshot.agents));
     } catch {
       // ignore
     }
+    updateAgentMapSyncState(markLocalAgentMapEdit(agentMapSyncRef.current));
     await persistAgentMapToBridge(prevSnapshot.doc, true);
     showToast(t.toasts.undoneGraphAction, 'info');
-  }, [persistAgentMapToBridge, showToast, t.toasts.undoneGraphAction]);
+  }, [persistAgentMapToBridge, showToast, t.toasts.undoneGraphAction, updateAgentMapSyncState]);
 
   const redoAgentMap = useCallback(async () => {
     const redoStack = agentMapRedoStackRef.current;
@@ -1711,14 +2023,14 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
     setAgentMapDoc(nextSnapshot.doc);
     setCustomAgents(nextSnapshot.agents);
     try {
-      window.localStorage.setItem(STORAGE_KEY_AGENT_MAP, JSON.stringify(nextSnapshot.doc));
       window.localStorage.setItem(STORAGE_KEY_AGENTS, JSON.stringify(nextSnapshot.agents));
     } catch {
       // ignore
     }
+    updateAgentMapSyncState(markLocalAgentMapEdit(agentMapSyncRef.current));
     await persistAgentMapToBridge(nextSnapshot.doc, true);
     showToast(t.toasts.redoneGraphAction, 'info');
-  }, [persistAgentMapToBridge, showToast, t.toasts.redoneGraphAction]);
+  }, [persistAgentMapToBridge, showToast, t.toasts.redoneGraphAction, updateAgentMapSyncState]);
 
   // When Bridge connects, sync disk agents / skills / plugins / mcp / models / gateway / agent-map
   useEffect(() => {
@@ -2872,6 +3184,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
         freeLlmApiUrl: cleanUrl,
         freeLlmApiKey: cleanKey,
       }));
+      void savePersistedSecret('freeLlmApiKey', cleanKey);
       setProviderEvaluationMessage(null);
       if (!cleanKey) {
         setProviderCompatibility('unconfigured');
@@ -3454,14 +3767,54 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
     [updateConversation]
   );
 
+  const openAuthenticatedEventSource = useCallback(
+    async (convId: string): Promise<{ es: EventSource } | { error: string }> => {
+      const cleanBridge = normalizeEndpointUrl(settingsRef.current.localBridgeUrl);
+      const ticketRes = await bridgeFetch(
+        `/session/${encodeURIComponent(convId)}/stream-ticket`,
+        {
+          method: 'POST',
+          signal: AbortSignal.timeout(5000),
+        }
+      );
+      if (!ticketRes.ok) {
+        const body = (await ticketRes.json().catch(() => ({}))) as { error?: string };
+        return {
+          error:
+            body.error ||
+            tf(tRef.current.runtime.bridgeRejectedSession, { status: ticketRes.status }),
+        };
+      }
+      const { ticket } = (await ticketRes.json()) as { ticket?: string };
+      if (!ticket) {
+        return { error: 'Bridge tidak mengembalikan tiket stream yang valid.' };
+      }
+      const es = new EventSource(
+        `${cleanBridge}/session/${encodeURIComponent(convId)}/events?ticket=${encodeURIComponent(ticket)}`
+      );
+      return { es };
+    },
+    [bridgeFetch, tf]
+  );
+
   const sendPromptToClaude = useCallback(
     async (
       convId: string,
       rawPrompt: string,
-      options?: { overrideConv?: ConversationSession }
-    ) => {
+      options?: {
+        overrideConv?: ConversationSession;
+        displayContent?: string;
+        attachments?: ChatAttachmentMeta[];
+        replaceErrorMessageId?: string;
+      }
+    ): Promise<{ ok: boolean; error?: string }> => {
       const promptTrimmed = rawPrompt.trim();
-      if (!promptTrimmed || deletedConversationIdsRef.current.has(convId)) return;
+      if (!promptTrimmed || deletedConversationIdsRef.current.has(convId)) {
+        return { ok: false };
+      }
+      if (inFlightSendKeysRef.current.has(convId)) {
+        return { ok: false, error: 'Permintaan sebelumnya untuk sesi ini masih dikirim.' };
+      }
 
       const { agentName: mentionedAgent, cleanPrompt } =
         extractAgentMention(promptTrimmed);
@@ -3477,45 +3830,25 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
           : null;
 
       const nowStr = new Date().toTimeString().slice(0, 8);
-      const userMsg: ChatMessage = {
-        id: `usr-${Date.now()}`,
-        role: 'user',
-        timestamp: nowStr,
-        content: promptTrimmed,
-      };
-
+      const displayText = options?.displayContent?.trim() || promptTrimmed;
       const autoTitle =
         targetConv &&
         targetConv.messages.length === 0 &&
         /^(Chat|Sesi)\s+\d+$/i.test(targetConv.title)
-          ? cleanPrompt.slice(0, 38) + (cleanPrompt.length > 38 ? '...' : '')
-          : targetConv?.title || cleanPrompt.slice(0, 38) || 'Chat';
+          ? displayText.slice(0, 38) + (displayText.length > 38 ? '...' : '')
+          : targetConv?.title || displayText.slice(0, 38) || 'Chat';
 
-      // Honest check: never simulate AI replies when Local Bridge or Claude CLI is missing
+      // Honest check: never simulate AI replies and never discard user draft when Bridge/CLI is missing
       if (bridgeStatus !== 'connected' || !claudeCliAvailable) {
         const errText =
           bridgeStatus !== 'connected'
             ? tf(t.runtime.cannotRunBridgeMissing, { url: settings.localBridgeUrl })
             : tf(t.runtime.cannotRunCliMissing, { error: claudeCliError || t.common.inactive });
-
-        const errMsg: ChatMessage = {
-          id: `err-${Date.now()}`,
-          role: 'assistant',
-          timestamp: nowStr,
-          isError: true,
-          content: errText,
-        };
-
-        updateConversation(convId, (c) => ({
-          ...c,
-          title: autoTitle,
-          messages: [...c.messages, userMsg, errMsg],
-          currentStage: t.runtime.cliUnavailableStage,
-          runtimeStatus: 'disconnected',
-          updatedAt: nowStr.slice(0, 5),
-        }));
-        return;
+        showToast(errText, 'warning');
+        return { ok: false, error: errText };
       }
+
+      inFlightSendKeysRef.current.add(convId);
 
       const prevCtrl = sendAbortControllersRef.current.get(convId);
       if (prevCtrl) {
@@ -3529,42 +3862,33 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
         eventSourcesRef.current.delete(convId);
       }
 
-      const cleanBridge = normalizeEndpointUrl(settings.localBridgeUrl);
-      const tokenParam = settings.bridgeToken.trim()
-        ? `?token=${encodeURIComponent(settings.bridgeToken.trim())}`
-        : '';
-      const assistantMsgId = `ast-${Date.now()}`;
-      const es = new EventSource(
-        `${cleanBridge}/session/${encodeURIComponent(convId)}/events${tokenParam}`
-      );
-      eventSourcesRef.current.set(convId, es);
-      es.onmessage = createSessionSseHandler({ convId, es, assistantMsgId, nowStr });
+      let es: EventSource;
+      try {
+        const opened = await openAuthenticatedEventSource(convId);
+        if ('error' in opened) {
+          inFlightSendKeysRef.current.delete(convId);
+          showToast(opened.error, 'error');
+          return { ok: false, error: opened.error };
+        }
+        es = opened.es;
+      } catch (err) {
+        inFlightSendKeysRef.current.delete(convId);
+        const msg = tf(tRef.current.runtime.bridgeContactFailed, {
+          error: err instanceof Error ? err.message : tRef.current.common.failed,
+        });
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
 
-      updateConversation(convId, (c) => ({
-        ...c,
-        title: autoTitle,
-        runtimeStatus: 'running',
-        currentStage: optionalAgent
-          ? formatTemplate(tRef.current.runtime.stageRunningWithAgent, { agent: optionalAgent })
-          : tRef.current.runtime.stageRunningNative,
-        pendingPermission: null,
-        updatedAt: tRef.current.runtime.updatedAtRunning,
-        messages: [
-          ...c.messages,
-          userMsg,
-          {
-            id: assistantMsgId,
-            role: 'assistant',
-            timestamp: nowStr,
-            content: '',
-            toolTrace: [],
-            fileChanges: [],
-            nativeSubagents: [],
-          },
-        ],
-      }));
+      const assistantMsgId = `ast-${Date.now()}`;
+      const bufferedEvents: MessageEvent[] = [];
+      es.onmessage = (evt) => {
+        bufferedEvents.push(evt);
+      };
+      eventSourcesRef.current.set(convId, es);
 
       const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 15_000);
       sendAbortControllersRef.current.set(convId, controller);
 
       try {
@@ -3595,7 +3919,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
           if (eventSourcesRef.current.get(convId) === es) {
             eventSourcesRef.current.delete(convId);
           }
-          return;
+          return { ok: false, error: 'Permintaan dibatalkan atau melewati batas waktu.' };
         }
 
         if (!res.ok) {
@@ -3607,39 +3931,77 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
           if (eventSourcesRef.current.get(convId) === es) {
             eventSourcesRef.current.delete(convId);
           }
-
-          updateConversation(convId, (c) => ({
-            ...c,
-            runtimeStatus: 'error',
-            currentStage: errText,
-            messages: c.messages.map((m) =>
-              m.id === assistantMsgId ? { ...m, isError: true, content: errText } : m
-            ),
-          }));
+          showToast(errText, 'error');
+          return { ok: false, error: errText };
         }
+
+        // Accepted by Local Bridge — now append (or replace on retry) messages cleanly
+        const userMsg: ChatMessage = {
+          id: `usr-${Date.now()}`,
+          role: 'user',
+          timestamp: nowStr,
+          content: displayText,
+          ...(options?.attachments && options.attachments.length > 0
+            ? { attachments: options.attachments }
+            : {}),
+        };
+
+        const assistantPlaceholder: ChatMessage = {
+          id: assistantMsgId,
+          role: 'assistant',
+          timestamp: nowStr,
+          content: '',
+          retryPrompt: promptTrimmed,
+          toolTrace: [],
+          fileChanges: [],
+          nativeSubagents: [],
+        };
+
+        updateConversation(convId, (c) => {
+          const baseMessages = options?.replaceErrorMessageId
+            ? c.messages.map((m) =>
+                m.id === options.replaceErrorMessageId ? assistantPlaceholder : m
+              )
+            : [...c.messages, userMsg, assistantPlaceholder];
+          return {
+            ...c,
+            title: autoTitle,
+            runtimeStatus: 'running',
+            currentStage: optionalAgent
+              ? formatTemplate(tRef.current.runtime.stageRunningWithAgent, { agent: optionalAgent })
+              : tRef.current.runtime.stageRunningNative,
+            pendingPermission: null,
+            updatedAt: tRef.current.runtime.updatedAtRunning,
+            messages: baseMessages,
+          };
+        });
+
+        const handler = createSessionSseHandler({ convId, es, assistantMsgId, nowStr });
+        es.onmessage = handler;
+        for (const buffered of bufferedEvents) {
+          handler(buffered);
+        }
+
+        return { ok: true };
       } catch (err) {
         es.close();
         if (eventSourcesRef.current.get(convId) === es) {
           eventSourcesRef.current.delete(convId);
         }
-        if (
-          (err instanceof Error && err.name === 'AbortError') ||
-          deletedConversationIdsRef.current.has(convId)
-        ) {
-          return;
+        const isAbort = err instanceof Error && err.name === 'AbortError';
+        if (deletedConversationIdsRef.current.has(convId)) {
+          return { ok: false };
         }
-        const msg = tf(tRef.current.runtime.bridgeContactFailed, {
-          error: err instanceof Error ? err.message : tRef.current.common.failed,
-        });
-        updateConversation(convId, (c) => ({
-          ...c,
-          runtimeStatus: 'disconnected',
-          currentStage: msg,
-          messages: c.messages.map((m) =>
-            m.id === assistantMsgId ? { ...m, isError: true, content: msg } : m
-          ),
-        }));
+        const msg = isAbort
+          ? 'Permintaan ke Local Bridge dibatalkan atau melewati batas waktu (15 detik).'
+          : tf(tRef.current.runtime.bridgeContactFailed, {
+              error: err instanceof Error ? err.message : tRef.current.common.failed,
+            });
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
       } finally {
+        window.clearTimeout(timeoutId);
+        inFlightSendKeysRef.current.delete(convId);
         if (sendAbortControllersRef.current.get(convId) === controller) {
           sendAbortControllersRef.current.delete(convId);
         }
@@ -3652,19 +4014,47 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
       claudeCliError,
       createSessionSseHandler,
       effectiveWorkspacePath,
+      openAuthenticatedEventSource,
       providerCompatibility,
       settings.bareMode,
-      settings.bridgeToken,
       settings.effortLevel,
       settings.freeLlmApiKey,
       settings.freeLlmApiUrl,
       settings.localBridgeUrl,
       settings.permissionPolicy,
       settings.primaryModel,
+      showToast,
       t,
       tf,
       updateConversation,
     ]
+  );
+
+  const retryFailedMessage = useCallback(
+    async (convId: string, errorMessageId: string): Promise<{ ok: boolean; error?: string }> => {
+      const conv = conversationsRef.current.find((c) => c.id === convId);
+      if (!conv) return { ok: false, error: 'Percakapan tidak ditemukan.' };
+      const errIdx = conv.messages.findIndex((m) => m.id === errorMessageId);
+      if (errIdx === -1) return { ok: false, error: 'Pesan error tidak ditemukan.' };
+      const errMsg = conv.messages[errIdx];
+      let promptToRetry = errMsg.retryPrompt || '';
+      if (!promptToRetry) {
+        for (let i = errIdx - 1; i >= 0; i -= 1) {
+          if (conv.messages[i].role === 'user' && conv.messages[i].content.trim()) {
+            promptToRetry = conv.messages[i].content;
+            break;
+          }
+        }
+      }
+      if (!promptToRetry.trim()) {
+        return { ok: false, error: 'Prompt sebelumnya tidak ditemukan untuk diulang.' };
+      }
+      return await sendPromptToClaude(convId, promptToRetry, {
+        overrideConv: conv,
+        replaceErrorMessageId: errorMessageId,
+      });
+    },
+    [sendPromptToClaude]
   );
 
   /**
@@ -3675,10 +4065,17 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
   const submitDraftPrompt = useCallback(
     async (
       rawPrompt: string,
-      options?: { requestedAgentName?: string | null }
+      options?: {
+        requestedAgentName?: string | null;
+        displayContent?: string;
+        attachments?: ChatAttachmentMeta[];
+      }
     ): Promise<{ ok: boolean; error?: string; conversation?: ConversationSession }> => {
       const promptTrimmed = rawPrompt.trim();
       if (!promptTrimmed) return { ok: false };
+      if (inFlightSendKeysRef.current.has('__draft__')) {
+        return { ok: false, error: 'Permintaan sebelumnya masih dikirim.' };
+      }
 
       if (bridgeStatus !== 'connected' || !claudeCliAvailable) {
         const errText =
@@ -3689,9 +4086,11 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
             : tf(tRef.current.runtime.cannotRunCliMissing, {
                 error: claudeCliError || tRef.current.common.inactive,
               });
-        showToast(errText);
+        showToast(errText, 'warning');
         return { ok: false, error: errText };
       }
+
+      inFlightSendKeysRef.current.add('__draft__');
 
       const { agentName: mentionedAgent, cleanPrompt } =
         extractAgentMention(promptTrimmed);
@@ -3705,14 +4104,25 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
       const convId = `conv-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
       const nowStr = new Date().toTimeString().slice(0, 8);
       const assistantMsgId = `ast-${Date.now()}`;
-      const cleanBridge = normalizeEndpointUrl(settings.localBridgeUrl);
-      const tokenParam = settings.bridgeToken.trim()
-        ? `?token=${encodeURIComponent(settings.bridgeToken.trim())}`
-        : '';
 
-      const es = new EventSource(
-        `${cleanBridge}/session/${encodeURIComponent(convId)}/events${tokenParam}`
-      );
+      let es: EventSource;
+      try {
+        const opened = await openAuthenticatedEventSource(convId);
+        if ('error' in opened) {
+          inFlightSendKeysRef.current.delete('__draft__');
+          showToast(opened.error, 'error');
+          return { ok: false, error: opened.error };
+        }
+        es = opened.es;
+      } catch (err) {
+        inFlightSendKeysRef.current.delete('__draft__');
+        const msg = tf(tRef.current.runtime.bridgeContactFailed, {
+          error: err instanceof Error ? err.message : tRef.current.common.failed,
+        });
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+
       const bufferedEvents: MessageEvent[] = [];
       es.onmessage = (evt) => {
         bufferedEvents.push(evt);
@@ -3720,6 +4130,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
       eventSourcesRef.current.set(convId, es);
 
       const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 15_000);
       sendAbortControllersRef.current.set(convId, controller);
 
       try {
@@ -3749,7 +4160,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
           if (eventSourcesRef.current.get(convId) === es) {
             eventSourcesRef.current.delete(convId);
           }
-          return { ok: false };
+          return { ok: false, error: 'Permintaan dibatalkan atau melewati batas waktu.' };
         }
 
         if (!res.ok) {
@@ -3761,18 +4172,22 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
           if (eventSourcesRef.current.get(convId) === es) {
             eventSourcesRef.current.delete(convId);
           }
-          showToast(errText);
+          showToast(errText, 'error');
           return { ok: false, error: errText };
         }
 
-        const titleSource = cleanPrompt || promptTrimmed;
+        const displayText = options?.displayContent?.trim() || promptTrimmed;
+        const titleSource = displayText || cleanPrompt || promptTrimmed;
         const autoTitle =
           titleSource.slice(0, 38) + (titleSource.length > 38 ? '...' : '') || 'Chat';
         const userMsg: ChatMessage = {
           id: `usr-${Date.now()}`,
           role: 'user',
           timestamp: nowStr,
-          content: promptTrimmed,
+          content: displayText,
+          ...(options?.attachments && options.attachments.length > 0
+            ? { attachments: options.attachments }
+            : {}),
         };
         const created = createEmptyConversation(convId, autoTitle, activeWorkspace.id);
         created.requestedAgentName = options?.requestedAgentName ?? null;
@@ -3788,6 +4203,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
             role: 'assistant',
             timestamp: nowStr,
             content: '',
+            retryPrompt: promptTrimmed,
             toolTrace: [],
             fileChanges: [],
             nativeSubagents: [],
@@ -3815,18 +4231,20 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
         if (eventSourcesRef.current.get(convId) === es) {
           eventSourcesRef.current.delete(convId);
         }
-        if (
-          (err instanceof Error && err.name === 'AbortError') ||
-          deletedConversationIdsRef.current.has(convId)
-        ) {
+        if (deletedConversationIdsRef.current.has(convId)) {
           return { ok: false };
         }
-        const msg = tf(tRef.current.runtime.bridgeContactFailed, {
-          error: err instanceof Error ? err.message : tRef.current.common.failed,
-        });
-        showToast(msg);
+        const isAbort = err instanceof Error && err.name === 'AbortError';
+        const msg = isAbort
+          ? 'Permintaan ke Local Bridge dibatalkan atau melewati batas waktu (15 detik).'
+          : tf(tRef.current.runtime.bridgeContactFailed, {
+              error: err instanceof Error ? err.message : tRef.current.common.failed,
+            });
+        showToast(msg, 'error');
         return { ok: false, error: msg };
       } finally {
+        window.clearTimeout(timeoutId);
+        inFlightSendKeysRef.current.delete('__draft__');
         if (sendAbortControllersRef.current.get(convId) === controller) {
           sendAbortControllersRef.current.delete(convId);
         }
@@ -3840,9 +4258,9 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
       claudeCliError,
       createSessionSseHandler,
       effectiveWorkspacePath,
+      openAuthenticatedEventSource,
       providerCompatibility,
       settings.bareMode,
-      settings.bridgeToken,
       settings.effortLevel,
       settings.freeLlmApiKey,
       settings.freeLlmApiUrl,
@@ -3852,6 +4270,157 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
       showToast,
       tf,
     ]
+  );
+
+  const refreshDiagnostics = useCallback(async (): Promise<BridgeDiagnosticsReport | null> => {
+    setDiagnosticsLoading(true);
+    try {
+      const res = await bridgeFetch(`/diagnostics${cwdParam}${cwdParam ? '&' : '?'}refresh=1`, {
+        method: 'GET',
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) return null;
+      const report = (await res.json()) as BridgeDiagnosticsReport;
+      setDiagnosticsReport(report);
+      return report;
+    } catch {
+      return null;
+    } finally {
+      setDiagnosticsLoading(false);
+    }
+  }, [bridgeFetch, cwdParam]);
+
+  const downloadRedactedLogs = useCallback(async (): Promise<boolean> => {
+    const lines: string[] = [
+      `APL-CC-V3 Diagnostic Export (${new Date().toISOString()})`,
+      `Mode: ${secretStorageMode}`,
+      `Bridge Status: ${bridgeStatus}`,
+      `CLI Available: ${claudeCliAvailable} (${claudeCliVersion || 'none'})`,
+      '---',
+    ];
+    if (bridgeStatus === 'connected') {
+      try {
+        const res = await bridgeFetch('/diagnostics/logs?limit=300');
+        if (res.ok) {
+          const data = (await res.json()) as { entries?: string[] };
+          if (Array.isArray(data.entries)) {
+            lines.push(...data.entries);
+          }
+        }
+      } catch {
+        lines.push('[Could not fetch Bridge log entries]');
+      }
+    }
+    const desktop = getDesktopApi();
+    if (desktop) {
+      const saved = await desktop.logs.exportRedacted(lines);
+      if (saved.ok) {
+        showToast(tRef.current.toasts.logsExported || 'Log diagnostik berhasil diekspor.', 'success');
+        return true;
+      }
+      if (saved.error) showToast(saved.error, 'error');
+      return false;
+    }
+    triggerTextDownload(
+      `apl-cc-diagnostics-${new Date().toISOString().slice(0, 10)}.log`,
+      `${lines.join('\n')}\n`
+    );
+    showToast(tRef.current.toasts.logsExported || 'Log diagnostik berhasil diekspor.', 'success');
+    return true;
+  }, [bridgeFetch, bridgeStatus, claudeCliAvailable, claudeCliVersion, secretStorageMode, showToast]);
+
+  const dismissOnboarding = useCallback(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEY_ONBOARDING_DONE, '1');
+    } catch {
+      // ignore
+    }
+    setDiagnosticsModalOpen(false);
+  }, []);
+
+  const exportBackupJson = useCallback(
+    (settingsOnly = false) => {
+      const bundle = buildStudioBackupBundle({
+        language,
+        settings,
+        ...(settingsOnly
+          ? {}
+          : {
+              conversations,
+              customAgents,
+              agentMapDoc,
+            }),
+      });
+      const prefix = settingsOnly ? 'apl-cc-settings' : 'apl-cc-backup';
+      triggerTextDownload(
+        `${prefix}-${new Date().toISOString().slice(0, 10)}.json`,
+        `${JSON.stringify(bundle, null, 2)}\n`,
+        'application/json;charset=utf-8'
+      );
+      showToast(tRef.current.toasts.backupExported || 'Backup berhasil diekspor (tanpa secret).', 'success');
+    },
+    [agentMapDoc, conversations, customAgents, language, settings, showToast]
+  );
+
+  const importBackupJson = useCallback(
+    (rawJson: string): { ok: boolean; error?: string } => {
+      const parsed = parseStudioBackupBundle(rawJson);
+      if (parsed.ok === false) {
+        showToast(parsed.error, 'error');
+        return { ok: false, error: parsed.error };
+      }
+      const { bundle } = parsed;
+      if (bundle.language) setLanguageState(bundle.language);
+      if (bundle.settings) {
+        setSettings((prev) => ({
+          ...prev,
+          ...stripSecretsFromSettings(bundle.settings!),
+          // Preserve active in-memory secrets when importing settings
+          bridgeToken: prev.bridgeToken,
+          freeLlmApiKey: prev.freeLlmApiKey,
+        }));
+      }
+      if (bundle.conversations) {
+        conversationsRef.current = bundle.conversations;
+        setConversations(bundle.conversations);
+        setActiveConversationId(resolveActiveConversationId(bundle.conversations, null));
+      }
+      if (bundle.customAgents) {
+        customAgentsRef.current = bundle.customAgents;
+        setCustomAgents(bundle.customAgents);
+      }
+      if (bundle.agentMapDoc) {
+        agentMapDocRef.current = bundle.agentMapDoc;
+        setAgentMapDoc(bundle.agentMapDoc);
+        updateAgentMapSyncState(markLocalAgentMapEdit(agentMapSyncRef.current));
+      }
+      showToast(tRef.current.toasts.backupImported || 'Backup berhasil dipulihkan.', 'success');
+      return { ok: true };
+    },
+    [showToast, updateAgentMapSyncState]
+  );
+
+  const exportConversationMarkdown = useCallback(
+    (convId?: string | null) => {
+      const targetId = convId || activeConversationIdRef.current;
+      const conv = targetId ? conversationsRef.current.find((c) => c.id === targetId) : undefined;
+      if (!conv) {
+        showToast('Tidak ada percakapan aktif untuk diekspor.', 'info');
+        return;
+      }
+      const safeName = (conv.title || conv.id)
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 48) || 'chat';
+      triggerTextDownload(
+        `${safeName}.md`,
+        formatConversationAsMarkdown(conv),
+        'text/markdown;charset=utf-8'
+      );
+      showToast(tRef.current.toasts.markdownExported || 'Percakapan diekspor ke Markdown.', 'success');
+    },
+    [showToast]
   );
 
   const stopActiveRun = useCallback(
@@ -3940,6 +4509,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
         getComposerDraftsSnapshot,
         setComposerDraft,
         sendPromptToClaude,
+        retryFailedMessage,
         submitDraftPrompt,
         stopActiveRun,
         respondToPermission,
@@ -3953,6 +4523,7 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
         exportAgentsJson,
         agentMapDoc,
         agentMapSyncing,
+        agentMapSaveStatus,
         agentMapError,
         agentMapConflict,
         agentMapCanUndo: agentMapUndoStack.length > 0,
@@ -3988,9 +4559,26 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
         claudeCliAvailable,
         claudeCliVersion,
         claudeCliError,
+        claudeCliPath,
+        claudeCliAuthConfigured,
         bridgeCapabilities,
         lastBridgeCheckAt,
+        diagnosticsReport,
+        diagnosticsLoading,
+        refreshDiagnostics,
+        downloadRedactedLogs,
+        secretStorageMode,
         testLocalBridge,
+        commandPaletteOpen,
+        setCommandPaletteOpen,
+        diagnosticsModalOpen,
+        setDiagnosticsModalOpen,
+        aboutModalOpen,
+        setAboutModalOpen,
+        dismissOnboarding,
+        exportBackupJson,
+        importBackupJson,
+        exportConversationMarkdown,
         providerCompatibility,
         providerCheckState,
         providerEvaluationMessage,

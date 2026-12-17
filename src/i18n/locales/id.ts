@@ -576,6 +576,9 @@ export const id = {
     undoneGraphAction: 'Perubahan graph terakhir dibatalkan (Undo)',
     redoneGraphAction: 'Perubahan graph diterapkan ulang (Redo)',
     graphSaved: 'Layout dan koneksi Agent Map berhasil disimpan',
+    graphSavedLocalPending: 'Disimpan lokal — akan disinkronkan saat Local Bridge terhubung',
+    graphConflict: 'Konflik versi Agent Map terdeteksi di disk',
+    graphSaveFailed: 'Gagal menyimpan Agent Map ke Local Bridge',
     connectionCreated: 'Koneksi workflow dibuat: {{from}} -> {{to}}',
     connectionDeleted: 'Koneksi workflow dihapus',
     freeLlmOpened: 'Aplikasi FreeLLMAPI dibuka / difokuskan',
@@ -587,6 +590,12 @@ export const id = {
     conversationRenamed: 'Nama diubah menjadi "{{title}}"',
     conversationDeleted: 'Percakapan dihapus',
     conversationDeleteStorageErr: 'Gagal menghapus percakapan dari penyimpanan lokal',
+    copied: 'Disalin ke clipboard',
+    logsExported: 'Log diagnostik (sudah disamarkan) berhasil diekspor',
+    backupExported: 'Backup berhasil diekspor (tanpa secret)',
+    backupImported: 'Backup berhasil dipulihkan',
+    markdownExported: 'Percakapan berhasil diekspor ke Markdown',
+    attachmentRejected: 'Lampiran file dilewati: {{reason}}',
   },
 
   runtime: {

@@ -7,9 +7,20 @@ const { spawn, execFile } = require('child_process');
 const express = require('express');
 const cors = require('cors');
 const { WebSocketServer, WebSocket } = require('ws');
+const {
+  resolveClaudeCli,
+  sanitizeChildEnv,
+  execResolvedCli,
+  spawnResolvedCli,
+  terminateProcessTree,
+} = require('./cliResolver');
+const { maskToken, createBridgeLogger } = require('./logger');
 
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.CLAUDE_BRIDGE_PORT || 47120);
+const DEFAULT_RUN_TIMEOUT_MS = 15 * 60 * 1000;
+const STREAM_TICKET_TTL_MS = 15 * 1000;
+const MAX_BACKUPS_PER_FILE = 20;
 
 const ALLOWED_PERMISSION_MODES = new Set([
   'default',
@@ -22,14 +33,31 @@ const ALLOWED_PERMISSION_MODES = new Set([
 
 const ALLOWED_EFFORT_LEVELS = new Set(['low', 'medium', 'high', 'max']);
 const SAFE_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+const SAFE_CONV_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
+const SAFE_MODEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:@/-]{0,127}$/;
+const SAFE_BACKUP_NAME_RE = /^agent-map\.json\.[0-9T-]{10,40}Z\.bak$/;
 const DANGEROUS_SHELL_RE = /[;&|`$<>()\\]/;
+const BLOCKED_METADATA_HOSTS = new Set([
+  '169.254.169.254',
+  'metadata.google.internal',
+  'metadata.goog',
+  '100.100.100.200',
+  '::ffff:169.254.169.254',
+]);
+
+function getTokenFilePath() {
+  if (process.env.CLAUDE_BRIDGE_TOKEN_FILE && process.env.CLAUDE_BRIDGE_TOKEN_FILE.trim()) {
+    return path.resolve(process.env.CLAUDE_BRIDGE_TOKEN_FILE.trim());
+  }
+  return path.join(os.homedir(), '.claude-studio', 'bridge-token');
+}
 
 function loadOrCreateBridgeToken() {
   if (process.env.CLAUDE_BRIDGE_TOKEN && process.env.CLAUDE_BRIDGE_TOKEN.trim()) {
     return process.env.CLAUDE_BRIDGE_TOKEN.trim();
   }
-  const studioDir = path.join(os.homedir(), '.claude-studio');
-  const tokenFile = path.join(studioDir, 'bridge-token');
+  const tokenFile = getTokenFilePath();
+  const studioDir = path.dirname(tokenFile);
   try {
     if (fs.existsSync(tokenFile)) {
       const saved = fs.readFileSync(tokenFile, 'utf8').trim();
@@ -46,8 +74,15 @@ function loadOrCreateBridgeToken() {
 
 const BRIDGE_TOKEN = loadOrCreateBridgeToken();
 
+const bridgeLogger = createBridgeLogger({
+  logDir: process.env.CLAUDE_BRIDGE_LOG_DIR || '',
+  secrets: [BRIDGE_TOKEN],
+  silent: process.env.CLAUDE_BRIDGE_SILENT === '1' || require.main !== module,
+});
+
 function constantTimeTokenEquals(provided, expected = BRIDGE_TOKEN) {
   if (typeof provided !== 'string' || !provided) return false;
+  if (typeof expected !== 'string' || !expected) return false;
   const a = Buffer.from(provided, 'utf8');
   const b = Buffer.from(expected, 'utf8');
   if (a.length !== b.length) return false;
@@ -55,20 +90,30 @@ function constantTimeTokenEquals(provided, expected = BRIDGE_TOKEN) {
 }
 
 function isAllowedOrigin(origin) {
-  if (!origin) return false;
+  if (typeof origin !== 'string' || !origin || origin === 'null') return false;
   if (process.env.ALLOWED_ORIGINS) {
-    const custom = process.env.ALLOWED_ORIGINS.split(',').map((s) => s.trim());
+    const custom = process.env.ALLOWED_ORIGINS.split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
     if (custom.includes(origin)) return true;
+  }
+  if (process.env.APP_URL) {
+    try {
+      const appOrigin = new URL(process.env.APP_URL.trim()).origin;
+      if (origin === appOrigin) return true;
+    } catch {
+      // Ignore invalid APP_URL
+    }
   }
   try {
     const u = new URL(origin);
+    if (u.protocol === 'app:' && u.hostname === 'apl-cc') {
+      return true;
+    }
     if (
       (u.hostname === 'localhost' || u.hostname === '127.0.0.1') &&
       (u.protocol === 'http:' || u.protocol === 'https:')
     ) {
-      return true;
-    }
-    if (u.protocol === 'https:' && (u.hostname.endsWith('.run.app') || u.hostname.endsWith('.aistudio.google.com'))) {
       return true;
     }
     return false;
@@ -90,20 +135,52 @@ function resolveSafeSubpath(baseDir, untrustedName, trustedExtension = '') {
   return targetResolved;
 }
 
+function isFilesystemRoot(dirPath) {
+  const parsed = path.parse(dirPath);
+  return parsed.root === dirPath;
+}
+
 function validateWorkspaceDir(rawDir) {
-  if (typeof rawDir !== 'string' || !rawDir.trim() || rawDir.trim() === '.') {
-    return { valid: true, resolved: process.cwd() };
+  if (rawDir === undefined || rawDir === null || (typeof rawDir === 'string' && (!rawDir.trim() || rawDir.trim() === '.'))) {
+    return { valid: true, resolved: fs.realpathSync(process.cwd()) };
   }
-  const resolved = path.resolve(rawDir.trim());
+  if (typeof rawDir !== 'string' || /[\0\r\n]/.test(rawDir)) {
+    return { valid: false, error: 'Jalur workspace mengandung karakter yang tidak valid.' };
+  }
+  const candidate = path.resolve(rawDir.trim());
+  let resolved;
   try {
-    const stat = fs.statSync(resolved);
+    const stat = fs.statSync(candidate);
     if (!stat.isDirectory()) {
-      return { valid: false, error: `Jalur ruang kerja bukan direktori: ${resolved}` };
+      return { valid: false, error: `Jalur workspace bukan direktori: ${candidate}` };
     }
-    return { valid: true, resolved };
+    resolved = fs.realpathSync(candidate);
   } catch {
-    return { valid: false, error: `Direktori ruang kerja tidak ditemukan di disk: ${resolved}` };
+    return { valid: false, error: `Direktori workspace tidak ditemukan di disk: ${candidate}` };
   }
+
+  if (isFilesystemRoot(resolved)) {
+    return { valid: false, error: 'Root filesystem tidak diizinkan sebagai workspace. Pilih folder proyek.' };
+  }
+
+  if (process.env.ALLOWED_WORKSPACE_ROOTS && process.env.ALLOWED_WORKSPACE_ROOTS.trim()) {
+    const roots = process.env.ALLOWED_WORKSPACE_ROOTS.split(path.delimiter)
+      .map((r) => r.trim())
+      .filter(Boolean)
+      .map((r) => {
+        try {
+          return fs.realpathSync(path.resolve(r));
+        } catch {
+          return path.resolve(r);
+        }
+      });
+    const insideAllowed = roots.some((root) => resolved === root || resolved.startsWith(root + path.sep));
+    if (!insideAllowed) {
+      return { valid: false, error: 'Direktori workspace berada di luar daftar ALLOWED_WORKSPACE_ROOTS.' };
+    }
+  }
+
+  return { valid: true, resolved };
 }
 
 function backupFileBeforeWrite(workspaceDir, targetPath) {
@@ -114,13 +191,29 @@ function backupFileBeforeWrite(workspaceDir, targetPath) {
   const safeBase = path.basename(targetPath).replace(/[^a-zA-Z0-9._-]/g, '_');
   const backupPath = path.join(backupRoot, `${safeBase}.${stamp}.bak`);
   fs.copyFileSync(targetPath, backupPath);
+
+  // Retain only the newest MAX_BACKUPS_PER_FILE backups for this base filename
+  try {
+    const prefix = `${safeBase}.`;
+    const matching = fs
+      .readdirSync(backupRoot)
+      .filter((name) => name.startsWith(prefix) && name.endsWith('.bak'))
+      .sort()
+      .reverse();
+    for (const stale of matching.slice(MAX_BACKUPS_PER_FILE)) {
+      fs.rmSync(path.join(backupRoot, stale), { force: true });
+    }
+  } catch {
+    // Ignore rotation cleanup errors
+  }
+
   return backupPath;
 }
 
 function atomicWriteFileSync(targetPath, content) {
   const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
   fs.writeFileSync(tmpPath, content, 'utf8');
   fs.renameSync(tmpPath, targetPath);
 }
@@ -130,6 +223,9 @@ function normalizeHttpUrl(rawUrl) {
     const parsed = new URL(String(rawUrl || '').trim());
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
     if (parsed.username || parsed.password) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (BLOCKED_METADATA_HOSTS.has(host)) return null;
+    if (/^169\.254\.\d+\.\d+$/.test(host)) return null;
     return parsed.toString().replace(/\/+$/, '');
   } catch {
     return null;
@@ -262,60 +358,121 @@ function sanitizeHeadersMap(headersObj) {
 }
 
 let cachedCapabilities = null;
+let cachedCliCacheKey = null;
 
-function inspectClaudeCapabilities(forceRefresh = false) {
-  if (cachedCapabilities && !forceRefresh) {
-    return Promise.resolve(cachedCapabilities);
+async function inspectClaudeCapabilities(forceRefresh = false) {
+  const cacheKey = `${process.env.CLAUDE_CLI_PATH || ''}::${process.env.PATH || ''}`;
+  if (cachedCapabilities && !forceRefresh && cachedCliCacheKey === cacheKey) {
+    return cachedCapabilities;
   }
-  return new Promise((resolve) => {
-    execFile('claude', ['--version'], { timeout: 3000, shell: false }, (verErr, verOut, verStderr) => {
-      if (verErr) {
-        cachedCapabilities = {
-          available: false,
-          version: null,
-          error:
-            verErr.code === 'ENOENT'
-              ? 'Claude Code CLI ("claude") tidak ditemukan di PATH.'
-              : verErr.message,
-          flags: {
-            outputStreamJson: false,
-            inputStreamJson: false,
-            includePartialMessages: false,
-            verbose: false,
-            resume: false,
-            permissionMode: false,
-            agentFlag: false,
-            pluginSubcommand: false,
-            mcpSubcommand: false,
-          },
-        };
-        resolve(cachedCapabilities);
-        return;
-      }
 
-      const version = (verOut || verStderr || '').trim() || 'installed';
-      execFile('claude', ['--help'], { timeout: 3500, shell: false }, (helpErr, helpOut, helpStderr) => {
-        const helpText = `${helpOut || ''}\n${helpStderr || ''}`;
-        cachedCapabilities = {
-          available: true,
-          version,
-          error: helpErr ? helpErr.message : null,
-          flags: {
-            outputStreamJson: /--output-format/.test(helpText),
-            inputStreamJson: /--input-format/.test(helpText),
-            includePartialMessages: /--include-partial-messages/.test(helpText),
-            verbose: /--verbose/.test(helpText),
-            resume: /--resume/.test(helpText),
-            permissionMode: /--permission-mode/.test(helpText),
-            agentFlag: /--agent\b/.test(helpText),
-            pluginSubcommand: /\bplugin\b/.test(helpText),
-            mcpSubcommand: /\bmcp\b/.test(helpText),
-          },
-        };
-        resolve(cachedCapabilities);
-      });
-    });
-  });
+  const resolved = resolveClaudeCli();
+  const emptyFlags = {
+    printFlag: false,
+    outputStreamJson: false,
+    inputStreamJson: false,
+    includePartialMessages: false,
+    verbose: false,
+    resume: false,
+    permissionMode: false,
+    effortFlag: false,
+    modelFlag: false,
+    bareFlag: false,
+    agentFlag: false,
+    pluginSubcommand: false,
+    mcpSubcommand: false,
+  };
+
+  if (!resolved.found) {
+    cachedCapabilities = {
+      available: false,
+      version: null,
+      executablePath: null,
+      cliKind: resolved.kind,
+      checkedLocations: resolved.checkedLocations,
+      error: resolved.error,
+      resolved,
+      flags: emptyFlags,
+    };
+    cachedCliCacheKey = cacheKey;
+    return cachedCapabilities;
+  }
+
+  const verRes = await execResolvedCli(resolved, ['--version'], { timeout: 4000 });
+  if (!verRes.ok) {
+    cachedCapabilities = {
+      available: false,
+      version: null,
+      executablePath: resolved.executablePath,
+      cliKind: resolved.kind,
+      checkedLocations: resolved.checkedLocations,
+      error: verRes.stderr.trim() || `Gagal memeriksa versi Claude Code CLI di ${resolved.executablePath}.`,
+      resolved,
+      flags: emptyFlags,
+    };
+    cachedCliCacheKey = cacheKey;
+    return cachedCapabilities;
+  }
+
+  const version = (verRes.stdout || verRes.stderr || '').trim() || 'installed';
+  const helpRes = await execResolvedCli(resolved, ['--help'], { timeout: 4000 });
+  const helpText = `${helpRes.stdout || ''}\n${helpRes.stderr || ''}`;
+
+  cachedCapabilities = {
+    available: true,
+    version,
+    executablePath: resolved.executablePath,
+    cliKind: resolved.kind,
+    checkedLocations: resolved.checkedLocations,
+    error: helpRes.ok ? null : helpRes.stderr.trim() || null,
+    resolved,
+    flags: {
+      printFlag: /(?:-p\b|--print\b)/.test(helpText),
+      outputStreamJson: /--output-format/.test(helpText),
+      inputStreamJson: /--input-format/.test(helpText),
+      includePartialMessages: /--include-partial-messages/.test(helpText),
+      verbose: /--verbose/.test(helpText),
+      resume: /--resume/.test(helpText),
+      permissionMode: /--permission-mode/.test(helpText),
+      effortFlag: /--effort\b/.test(helpText),
+      modelFlag: /--model\b/.test(helpText),
+      bareFlag: /--bare\b/.test(helpText),
+      agentFlag: /--agent\b/.test(helpText),
+      pluginSubcommand: /\bplugin\b/.test(helpText),
+      mcpSubcommand: /\bmcp\b/.test(helpText),
+    },
+  };
+  cachedCliCacheKey = cacheKey;
+  return cachedCapabilities;
+}
+
+function checkCliAuthStatus() {
+  if (process.env.ANTHROPIC_API_KEY && process.env.ANTHROPIC_API_KEY.trim()) {
+    return { configured: true, method: 'env-api-key' };
+  }
+  if (process.env.ANTHROPIC_AUTH_TOKEN && process.env.ANTHROPIC_AUTH_TOKEN.trim()) {
+    return { configured: true, method: 'env-auth-token' };
+  }
+  try {
+    const credPath = path.join(os.homedir(), '.claude', '.credentials.json');
+    if (fs.existsSync(credPath) && fs.statSync(credPath).size > 2) {
+      return { configured: true, method: 'credentials-file' };
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const claudeJson = path.join(os.homedir(), '.claude.json');
+    if (fs.existsSync(claudeJson)) {
+      const parsed = JSON.parse(fs.readFileSync(claudeJson, 'utf8'));
+      if (parsed && typeof parsed === 'object' && parsed.oauthAccount) {
+        return { configured: true, method: 'oauth-account' };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return { configured: false, method: 'unknown' };
 }
 
 function buildClaudeCliArgs({
@@ -328,46 +485,53 @@ function buildClaudeCliArgs({
   agentName,
   capabilities,
 }) {
-  const useInputStreamJson = Boolean(capabilities?.flags?.inputStreamJson);
-  const args = useInputStreamJson ? [] : ['-p', prompt];
+  const flags = capabilities?.flags || {};
+  const useInputStreamJson = Boolean(flags.inputStreamJson);
+  // Always include -p (non-interactive print mode) including when using --input-format stream-json
+  const args = useInputStreamJson ? ['-p'] : ['-p', String(prompt || '')];
 
-  if (capabilities?.flags?.outputStreamJson !== false) {
+  if (flags.outputStreamJson !== false) {
     args.push('--output-format', 'stream-json');
   }
   if (useInputStreamJson) {
     args.push('--input-format', 'stream-json');
   }
-  if (capabilities?.flags?.includePartialMessages) {
+  if (flags.includePartialMessages) {
     args.push('--include-partial-messages');
   }
-  if (capabilities?.flags?.verbose !== false) {
+  if (flags.verbose !== false) {
     args.push('--verbose');
   }
 
-  if (claudeSessionId && typeof claudeSessionId === 'string' && SAFE_SLUG_RE.test(claudeSessionId)) {
+  if (
+    claudeSessionId &&
+    typeof claudeSessionId === 'string' &&
+    SAFE_CONV_ID_RE.test(claudeSessionId) &&
+    flags.resume !== false
+  ) {
     args.push('--resume', claudeSessionId);
   }
 
-  if (ALLOWED_PERMISSION_MODES.has(permissionMode)) {
+  if (ALLOWED_PERMISSION_MODES.has(permissionMode) && flags.permissionMode !== false) {
     args.push('--permission-mode', permissionMode);
   }
 
-  if (ALLOWED_EFFORT_LEVELS.has(effortLevel)) {
+  if (ALLOWED_EFFORT_LEVELS.has(effortLevel) && flags.effortFlag !== false) {
     args.push('--effort', effortLevel);
   }
 
-  if (typeof model === 'string' && model.trim()) {
+  if (typeof model === 'string' && model.trim() && flags.modelFlag !== false) {
     const cleanModel = model.replace(/\s*\(.*?\)/g, '').trim();
-    if (cleanModel) {
+    if (cleanModel && SAFE_MODEL_RE.test(cleanModel)) {
       args.push('--model', cleanModel);
     }
   }
 
-  if (agentName && typeof agentName === 'string' && SAFE_SLUG_RE.test(agentName) && capabilities?.flags?.agentFlag) {
+  if (agentName && typeof agentName === 'string' && SAFE_SLUG_RE.test(agentName) && flags.agentFlag) {
     args.push('--agent', agentName);
   }
 
-  if (bareMode === true) {
+  if (bareMode === true && flags.bareFlag !== false) {
     args.push('--bare');
   }
 
@@ -375,7 +539,7 @@ function buildClaudeCliArgs({
 }
 
 function buildClaudeEnv({ providerUrl, providerApiKey, providerCompatible, effortLevel }) {
-  const env = { ...process.env };
+  const env = sanitizeChildEnv(process.env);
   // Preserve CLAUDE_CODE_EFFORT_LEVEL=max & UltraCode config when host or session selects max effort
   if (effortLevel === 'max' && !env.CLAUDE_CODE_EFFORT_LEVEL) {
     env.CLAUDE_CODE_EFFORT_LEVEL = 'max';
@@ -803,22 +967,61 @@ async function checkFreeLlmGatewayStatus(rawUrl, rawApiKey) {
   };
 }
 
-function createBridgeApp() {
+function createBridgeApp(options = {}) {
   const app = express();
+  const expectedToken = typeof options.token === 'string' && options.token.trim() ? options.token.trim() : BRIDGE_TOKEN;
+  const ticketTtlMs = Math.max(100, Math.min(60_000, Number(options.ticketTtlMs || STREAM_TICKET_TTL_MS)));
+  const logger = options.logger || bridgeLogger;
+  logger.addSecret(expectedToken);
+
   const activeRuns = new Map();
   const sseClients = new Map();
+  const streamTickets = new Map();
 
-  // Strict CORS origin validation (rejects untrusted websites)
+  function sweepExpiredTickets() {
+    const now = Date.now();
+    for (const [k, v] of streamTickets.entries()) {
+      if (now > v.expiresAt) streamTickets.delete(k);
+    }
+  }
+
+  function issueStreamTicket(scope, conversationId = null) {
+    sweepExpiredTickets();
+    if (streamTickets.size >= 256) {
+      const oldest = streamTickets.keys().next().value;
+      if (oldest) streamTickets.delete(oldest);
+    }
+    const ticket = crypto.randomBytes(24).toString('base64url');
+    const expiresAt = Date.now() + ticketTtlMs;
+    streamTickets.set(ticket, { scope, conversationId, expiresAt });
+    return { ticket, expiresAt };
+  }
+
+  function consumeStreamTicket(ticket, expectedScope, expectedConversationId = null) {
+    if (typeof ticket !== 'string' || ticket.length < 16 || ticket.length > 128) return false;
+    const entry = streamTickets.get(ticket);
+    if (!entry) return false;
+    // Atomic single-use removal before verifying expiry/scope
+    streamTickets.delete(ticket);
+    if (Date.now() > entry.expiresAt) return false;
+    if (entry.scope !== expectedScope) return false;
+    if (expectedScope === 'sse' && entry.conversationId !== expectedConversationId) return false;
+    return true;
+  }
+
+  // Strict CORS origin validation (rejects untrusted websites & wildcard subdomains)
   app.use((req, res, next) => {
     const origin = req.headers.origin;
     if (origin && !isAllowedOrigin(origin)) {
-      return res.status(403).json({ error: 'Asal (origin) tidak diizinkan oleh kebijakan CORS Local Bridge.' });
+      return res.status(403).json({ error: 'Origin tidak diizinkan oleh kebijakan CORS Local Bridge.' });
     }
     if (origin) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Private-Network', 'true');
     }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
     next();
   });
 
@@ -829,23 +1032,26 @@ function createBridgeApp() {
         return cb(null, isAllowedOrigin(origin));
       },
       methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization', 'X-Bridge-Token'],
+      allowedHeaders: ['Content-Type', 'Authorization', 'X-Bridge-Token', 'X-Provider-Api-Key'],
       credentials: false,
     })
   );
 
   app.use(express.json({ limit: '256kb' }));
 
-  const requireAuth = (req, res, next) => {
+  const extractHeaderToken = (req) => {
     const authHeader = String(req.headers.authorization || '');
     const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     const xToken = String(req.headers['x-bridge-token'] || '').trim();
-    const queryToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
-    const provided = bearer || xToken || queryToken;
+    return bearer || xToken;
+  };
 
-    if (!constantTimeTokenEquals(provided)) {
+  // Standard endpoints strictly require Authorization header or X-Bridge-Token (never query-string token)
+  const requireAuth = (req, res, next) => {
+    const provided = extractHeaderToken(req);
+    if (!constantTimeTokenEquals(provided, expectedToken)) {
       return res.status(401).json({
-        error: 'Tidak diizinkan: token Local Bridge yang valid diperlukan.',
+        error: 'Tidak diizinkan: token Local Bridge yang valid diperlukan di header Authorization.',
         code: 'BRIDGE_AUTH_REQUIRED',
       });
     }
@@ -862,7 +1068,11 @@ function createBridgeApp() {
     const listeners = sseClients.get(conversationId);
     if (listeners) {
       for (const clientRes of listeners) {
-        clientRes.write(`data: ${payload}\n\n`);
+        try {
+          clientRes.write(`data: ${payload}\n\n`);
+        } catch {
+          // Ignore broken pipe
+        }
       }
     }
     if (wssRef) {
@@ -872,6 +1082,19 @@ function createBridgeApp() {
         }
       });
     }
+  }
+
+  function closeAllSseClients() {
+    for (const listeners of sseClients.values()) {
+      for (const clientRes of listeners) {
+        try {
+          clientRes.end();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    sseClients.clear();
   }
 
   // Unauthenticated minimal liveness check (never exposes local paths, cwd, or CLI internals)
@@ -886,17 +1109,80 @@ function createBridgeApp() {
   // Authenticated full diagnostic check + dynamic CLI capabilities
   app.get('/health/details', requireAuth, async (req, res) => {
     const cli = await inspectClaudeCapabilities(req.query.refresh === '1');
+    const auth = checkCliAuthStatus();
     res.status(200).json({
       status: 'ok',
       message: cli.available
         ? `Bridge terautentikasi · Claude Code CLI (${cli.version})`
-        : 'Bridge terautentikasi · Claude Code CLI tidak ditemukan di PATH',
+        : 'Bridge terautentikasi · Claude Code CLI tidak ditemukan',
       claudeAvailable: cli.available,
       claudeVersion: cli.version,
       claudeError: cli.error,
+      claudeExecutablePath: cli.executablePath,
+      claudeCliKind: cli.cliKind,
+      claudeAuth: auth,
       capabilities: cli.flags,
       activeRuns: activeRuns.size,
       protocol: 'claude-cli-stream-json-v2',
+      effortLevelEnv: process.env.CLAUDE_CODE_EFFORT_LEVEL || null,
+      ultraCodeActive: (process.env.CLAUDE_CODE_EFFORT_LEVEL || '').toLowerCase() === 'max',
+    });
+  });
+
+  // Comprehensive diagnostic check (for onboarding wizard & troubleshooting)
+  app.get('/diagnostics', requireAuth, async (req, res) => {
+    const cli = await inspectClaudeCapabilities(req.query.refresh === '1');
+    const auth = checkCliAuthStatus();
+    const dirCheck = validateWorkspaceDir(req.query.cwd || '.');
+    const modelsInfo = inspectClaudeModels(dirCheck.valid ? dirCheck.resolved : process.cwd());
+    const models = await Promise.resolve(modelsInfo).catch(() => null);
+    res.status(200).json({
+      timestamp: new Date().toISOString(),
+      platform: process.platform,
+      arch: process.arch,
+      nodeVersion: process.version,
+      host: HOST,
+      port: Number(req.socket?.localPort || PORT),
+      tokenConfigured: true,
+      tokenMask: maskToken(expectedToken),
+      cli: {
+        available: cli.available,
+        version: cli.version,
+        executablePath: cli.executablePath,
+        kind: cli.cliKind,
+        error: cli.error,
+        checkedLocations: cli.checkedLocations || [],
+        flags: cli.flags,
+      },
+      cliAuth: auth,
+      workspace: {
+        valid: dirCheck.valid,
+        resolved: dirCheck.valid ? dirCheck.resolved : null,
+        error: dirCheck.valid ? null : dirCheck.error,
+      },
+      effortLevel: process.env.CLAUDE_CODE_EFFORT_LEVEL || null,
+      ultraCodeActive: Boolean(models?.ultraCodeActive || (process.env.CLAUDE_CODE_EFFORT_LEVEL || '').toLowerCase() === 'max'),
+      activeModel: models?.activeModel || null,
+      activeRuns: activeRuns.size,
+    });
+  });
+
+  // Redacted bounded log export
+  app.get('/diagnostics/logs', requireAuth, (req, res) => {
+    const limit = Math.max(1, Math.min(400, Number(req.query.limit || 200)));
+    res.status(200).json({
+      entries: logger.getEntries(limit),
+      redacted: true,
+    });
+  });
+
+  // Single-use short-lived ticket for WebSocket authentication (avoids long-lived token in URL)
+  app.post('/ws/ticket', requireAuth, (_req, res) => {
+    const issued = issueStreamTicket('ws');
+    res.status(200).json({
+      ticket: issued.ticket,
+      expiresAt: new Date(issued.expiresAt).toISOString(),
+      ttlMs: ticketTtlMs,
     });
   });
 
@@ -1212,6 +1498,66 @@ function createBridgeApp() {
     }
   });
 
+  app.get('/agent-map/backups', requireAuth, (req, res) => {
+    const dirCheck = validateWorkspaceDir(req.query.cwd || '.');
+    if (!dirCheck.valid) return res.status(400).json({ error: dirCheck.error });
+    const backupRoot = path.resolve(dirCheck.resolved, '.claude', '.backups');
+    if (!fs.existsSync(backupRoot)) {
+      return res.status(200).json({ backups: [] });
+    }
+    try {
+      const files = fs
+        .readdirSync(backupRoot)
+        .filter((name) => SAFE_BACKUP_NAME_RE.test(name))
+        .sort()
+        .reverse()
+        .slice(0, MAX_BACKUPS_PER_FILE)
+        .map((name) => {
+          const stat = fs.statSync(path.join(backupRoot, name));
+          return { name, size: stat.size, modifiedAt: stat.mtime.toISOString() };
+        });
+      return res.status(200).json({ backups: files });
+    } catch {
+      return res.status(200).json({ backups: [] });
+    }
+  });
+
+  app.post('/agent-map/restore', requireAuth, (req, res) => {
+    const { cwd, backupName } = req.body || {};
+    const dirCheck = validateWorkspaceDir(cwd || '.');
+    if (!dirCheck.valid) return res.status(400).json({ error: dirCheck.error });
+    if (typeof backupName !== 'string' || !SAFE_BACKUP_NAME_RE.test(backupName)) {
+      return res.status(400).json({ error: 'Nama file backup tidak valid.' });
+    }
+    const backupRoot = path.resolve(dirCheck.resolved, '.claude', '.backups');
+    const sourcePath = path.resolve(backupRoot, backupName);
+    if (!sourcePath.startsWith(backupRoot + path.sep) || !fs.existsSync(sourcePath)) {
+      return res.status(404).json({ error: 'File backup tidak ditemukan.' });
+    }
+    const parsed = readJsonFileSafe(sourcePath);
+    const sanitized = sanitizeAgentMapDocument(parsed);
+    if (!sanitized.valid) {
+      return res.status(422).json({ error: 'File backup tidak valid.' });
+    }
+    const targetPath = resolveSafeSubpath(path.join(dirCheck.resolved, '.claude'), 'agent-map', '.json');
+    const current = fs.existsSync(targetPath) ? readJsonFileSafe(targetPath) : null;
+    const nextVersion = (Number(current?.version) || 0) + 1;
+    const restoredDoc = {
+      ...sanitized.document,
+      schemaVersion: 1,
+      version: nextVersion,
+      updatedAt: new Date().toISOString(),
+      updatedBy: 'ui',
+    };
+    try {
+      backupFileBeforeWrite(dirCheck.resolved, targetPath);
+      atomicWriteFileSync(targetPath, `${JSON.stringify(restoredDoc, null, 2)}\n`);
+      return res.status(200).json({ restored: true, document: restoredDoc });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal memulihkan backup Agent Map.' });
+    }
+  });
+
   // =========================================================================
   // NATIVE CUSTOM AGENTS (.claude/agents/*.md & ~/.claude/agents/*.md)
   // =========================================================================
@@ -1491,17 +1837,23 @@ function createBridgeApp() {
   // =========================================================================
   // NATIVE PLUGINS (claude plugin CLI + ~/.claude/plugins)
   // =========================================================================
-  function runClaudeCliCommand(args, cwd) {
-    return new Promise((resolve) => {
-      execFile('claude', args, { cwd, timeout: 15000, shell: false }, (err, stdout, stderr) => {
-        resolve({
-          ok: !err,
-          code: err ? err.code || 1 : 0,
-          stdout: (stdout || '').trim(),
-          stderr: (stderr || (err ? err.message : '')).trim(),
-        });
-      });
-    });
+  async function runClaudeCliCommand(args, cwd) {
+    const cli = await inspectClaudeCapabilities();
+    if (!cli.available || !cli.resolved) {
+      return {
+        ok: false,
+        code: 'ENOENT',
+        stdout: '',
+        stderr: cli.error || 'Claude Code CLI tidak ditemukan.',
+      };
+    }
+    const res = await execResolvedCli(cli.resolved, args, { cwd, timeout: 15000 });
+    return {
+      ok: res.ok,
+      code: res.code,
+      stdout: res.stdout.trim(),
+      stderr: res.stderr.trim(),
+    };
   }
 
   app.get('/plugins', requireAuth, async (req, res) => {
@@ -1826,7 +2178,7 @@ function createBridgeApp() {
         if (settled) return;
         settled = true;
         try {
-          if (child && !child.killed) child.kill('SIGTERM');
+          if (child && !child.killed) terminateProcessTree(child);
         } catch {
           // ignore
         }
@@ -1846,8 +2198,9 @@ function createBridgeApp() {
       try {
         child = spawn(cfg.command, Array.isArray(cfg.args) ? cfg.args : [], {
           cwd: ws,
-          env: { ...process.env, ...(cfg.env || {}) },
+          env: sanitizeChildEnv({ ...process.env, ...(cfg.env || {}) }),
           shell: false,
+          windowsHide: true,
           stdio: ['pipe', 'pipe', 'pipe'],
         });
       } catch (err) {
@@ -1919,8 +2272,37 @@ function createBridgeApp() {
   // =========================================================================
   // REAL-TIME CLAUDE CODE CLI EXECUTION & SSE STREAMING
   // =========================================================================
-  app.get('/session/:conversationId/events', requireAuth, (req, res) => {
+  app.post('/session/:conversationId/stream-ticket', requireAuth, (req, res) => {
     const { conversationId } = req.params;
+    if (!SAFE_CONV_ID_RE.test(conversationId || '')) {
+      return res.status(400).json({ error: 'conversationId tidak valid.' });
+    }
+    const issued = issueStreamTicket('sse', conversationId);
+    return res.status(200).json({
+      ticket: issued.ticket,
+      expiresAt: new Date(issued.expiresAt).toISOString(),
+      ttlMs: ticketTtlMs,
+    });
+  });
+
+  app.get('/session/:conversationId/events', (req, res) => {
+    const { conversationId } = req.params;
+    if (!SAFE_CONV_ID_RE.test(conversationId || '')) {
+      return res.status(400).json({ error: 'conversationId tidak valid.' });
+    }
+    const headerToken = extractHeaderToken(req);
+    const ticket = typeof req.query.ticket === 'string' ? req.query.ticket.trim() : '';
+    const authorized =
+      constantTimeTokenEquals(headerToken, expectedToken) ||
+      consumeStreamTicket(ticket, 'sse', conversationId);
+
+    if (!authorized) {
+      return res.status(401).json({
+        error: 'Tidak diizinkan: tiket stream sekali pakai atau header Authorization diperlukan.',
+        code: 'BRIDGE_AUTH_REQUIRED',
+      });
+    }
+
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -1964,17 +2346,24 @@ function createBridgeApp() {
       providerCompatible,
     } = req.body || {};
 
-    if (!conversationId || typeof prompt !== 'string' || !prompt.trim()) {
-      return res.status(400).json({ error: 'conversationId dan prompt yang tidak kosong wajib diisi.' });
+    if (typeof conversationId !== 'string' || !SAFE_CONV_ID_RE.test(conversationId)) {
+      return res.status(400).json({ error: 'conversationId tidak valid.' });
+    }
+    if (typeof prompt !== 'string' || !prompt.trim()) {
+      return res.status(400).json({ error: 'prompt tidak boleh kosong.' });
     }
     if (activeRuns.has(conversationId)) {
       return res.status(409).json({ error: 'Sesi Claude Code ini sudah memiliki proses yang sedang berjalan.' });
     }
 
+    if (typeof providerApiKey === 'string' && providerApiKey.trim()) {
+      logger.addSecret(providerApiKey.trim());
+    }
+
     const capabilities = await inspectClaudeCapabilities();
-    if (!capabilities.available) {
+    if (!capabilities.available || !capabilities.resolved) {
       return res.status(503).json({
-        error: capabilities.error || 'Claude Code CLI tidak tersedia di PATH.',
+        error: capabilities.error || 'Claude Code CLI tidak tersedia.',
         code: 'CLAUDE_CLI_NOT_FOUND',
       });
     }
@@ -2004,19 +2393,38 @@ function createBridgeApp() {
 
     let child;
     try {
-      child = spawn('claude', args, {
+      child = spawnResolvedCli(capabilities.resolved, args, {
         cwd: dirCheck.resolved,
         env,
-        shell: false,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (err) {
+      const msg = logger.redact(err instanceof Error ? err.message : 'error tidak diketahui');
+      logger.error('Gagal menjalankan Claude Code CLI', { conversationId, error: msg });
       return res.status(500).json({
-        error: `Gagal menjalankan CLI claude: ${err instanceof Error ? err.message : 'galat tidak diketahui'}`,
+        error: `Gagal menjalankan CLI claude: ${msg}`,
       });
     }
 
-    activeRuns.set(conversationId, { child, startedAt: Date.now() });
+    const runTimeoutMs = Math.max(
+      1000,
+      Math.min(60 * 60 * 1000, Number(process.env.CLAUDE_RUN_TIMEOUT_MS || DEFAULT_RUN_TIMEOUT_MS))
+    );
+    const timeoutTimer = setTimeout(() => {
+      const active = activeRuns.get(conversationId);
+      if (active && active.child === child) {
+        logger.warn('Sesi Claude Code melewati batas waktu, menghentikan proses', { conversationId, runTimeoutMs });
+        broadcastToConversation(conversationId, {
+          type: 'session:error',
+          message: `Proses Claude Code dihentikan karena melewati batas waktu (${Math.round(runTimeoutMs / 1000)} detik).`,
+        });
+        terminateProcessTree(child);
+      }
+    }, runTimeoutMs);
+    if (typeof timeoutTimer.unref === 'function') timeoutTimer.unref();
+
+    activeRuns.set(conversationId, { child, startedAt: Date.now(), timeoutTimer });
+    logger.info('Menjalankan sesi Claude Code', { conversationId, cliKind: capabilities.cliKind });
 
     if (useInputStreamJson && child.stdin && !child.stdin.destroyed) {
       const initialTurn = JSON.stringify({
@@ -2055,12 +2463,24 @@ function createBridgeApp() {
     child.stderr.on('data', (chunk) => {
       const text = chunk.toString('utf8').trim();
       if (text) {
-        broadcastToConversation(conversationId, { type: 'claude:stderr', text });
+        const safeText = text.split(expectedToken).join('[REDACTED]');
+        logger.warn('Claude Code stderr', { conversationId, stderr: safeText.slice(0, 400) });
+        broadcastToConversation(conversationId, { type: 'claude:stderr', text: safeText });
       }
     });
 
+    const cleanupRun = () => {
+      const active = activeRuns.get(conversationId);
+      if (active && active.child === child) {
+        clearTimeout(active.timeoutTimer);
+        activeRuns.delete(conversationId);
+      } else {
+        clearTimeout(timeoutTimer);
+      }
+    };
+
     child.on('close', (code, signal) => {
-      activeRuns.delete(conversationId);
+      cleanupRun();
       if (stdoutBuffer.trim()) {
         try {
           const parsed = JSON.parse(stdoutBuffer.trim());
@@ -2079,8 +2499,10 @@ function createBridgeApp() {
     });
 
     child.on('error', (err) => {
-      activeRuns.delete(conversationId);
-      broadcastToConversation(conversationId, { type: 'session:error', message: err.message });
+      cleanupRun();
+      const safeErr = logger.redact(err.message);
+      logger.error('Error proses Claude Code', { conversationId, error: safeErr });
+      broadcastToConversation(conversationId, { type: 'session:error', message: safeErr });
     });
 
     res.status(202).json({
@@ -2094,24 +2516,15 @@ function createBridgeApp() {
 
   app.post('/session/:conversationId/stop', requireAuth, (req, res) => {
     const { conversationId } = req.params;
+    if (!SAFE_CONV_ID_RE.test(conversationId || '')) {
+      return res.status(400).json({ error: 'conversationId tidak valid.' });
+    }
     const run = activeRuns.get(conversationId);
     if (!run) {
       return res.status(404).json({ error: 'Tidak ada proses Claude Code aktif untuk percakapan ini.' });
     }
-    try {
-      run.child.kill('SIGTERM');
-      setTimeout(() => {
-        if (!run.child.killed) {
-          try {
-            run.child.kill('SIGKILL');
-          } catch {
-            // ignore
-          }
-        }
-      }, 2000).unref();
-    } catch {
-      // ignore
-    }
+    clearTimeout(run.timeoutTimer);
+    terminateProcessTree(run.child);
     broadcastToConversation(conversationId, {
       type: 'session:stopped',
       message: 'Eksekusi dihentikan oleh pengguna.',
@@ -2121,21 +2534,31 @@ function createBridgeApp() {
 
   app.post('/session/:conversationId/permission', requireAuth, (req, res) => {
     const { conversationId } = req.params;
+    if (!SAFE_CONV_ID_RE.test(conversationId || '')) {
+      return res.status(400).json({ error: 'conversationId tidak valid.' });
+    }
     const { requestId, allow, reason } = req.body || {};
+    if (typeof requestId !== 'string' || !requestId.trim() || requestId.length > 128) {
+      return res.status(400).json({ error: 'requestId wajib berupa string yang valid.' });
+    }
     const run = activeRuns.get(conversationId);
     if (!run || !run.child.stdin || run.child.stdin.destroyed) {
-      return res.status(404).json({ error: 'Tidak ada aliran Claude Code aktif yang menunggu respons izin stdin.' });
+      return res.status(404).json({ error: 'Tidak ada proses Claude Code aktif yang menunggu respons izin.' });
     }
     const responsePayload = JSON.stringify({
       type: 'control_response',
-      request_id: requestId,
+      request_id: requestId.trim(),
       behavior: allow ? 'allow' : 'deny',
-      message: reason || (allow ? 'Disetujui oleh pengguna' : 'Ditolak oleh pengguna'),
+      message: typeof reason === 'string' && reason.trim()
+        ? reason.trim().slice(0, 500)
+        : allow
+          ? 'Disetujui oleh pengguna'
+          : 'Ditolak oleh pengguna',
     });
     run.child.stdin.write(`${responsePayload}\n`);
     broadcastToConversation(conversationId, {
       type: 'session:permission_resolved',
-      requestId,
+      requestId: requestId.trim(),
       allow: Boolean(allow),
     });
     return res.status(200).json({ delivered: true });
@@ -2144,27 +2567,128 @@ function createBridgeApp() {
   return {
     app,
     activeRuns,
+    logger,
+    expectedToken,
+    consumeStreamTicket,
+    closeAllSseClients,
     attachWebSocketServer(wss) {
       wssRef = wss;
     },
   };
 }
 
-if (require.main === module) {
-  const { app, activeRuns, attachWebSocketServer } = createBridgeApp();
-  const server = http.createServer(app);
+function getDefaultLockFilePath(port = PORT) {
+  if (process.env.CLAUDE_BRIDGE_LOCK_FILE && process.env.CLAUDE_BRIDGE_LOCK_FILE.trim()) {
+    return path.resolve(process.env.CLAUDE_BRIDGE_LOCK_FILE.trim());
+  }
+  return path.join(os.homedir(), '.claude-studio', `bridge-${port}.lock`);
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err && err.code === 'EPERM';
+  }
+}
+
+function acquireInstanceLock(lockFile, port) {
+  if (!lockFile) return { acquired: true, lockFile: null };
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true, mode: 0o700 });
+  const payload = JSON.stringify({ pid: process.pid, port, startedAt: new Date().toISOString() });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      fs.writeFileSync(lockFile, payload, { flag: 'wx', mode: 0o600 });
+      return { acquired: true, lockFile };
+    } catch (err) {
+      if (err && err.code === 'EEXIST') {
+        try {
+          const existing = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+          if (existing && isPidAlive(Number(existing.pid)) && Number(existing.pid) !== process.pid) {
+            const busyErr = new Error(
+              `Instance Local Bridge lain sudah berjalan (PID ${existing.pid}, port ${existing.port || port}).`
+            );
+            busyErr.code = 'BRIDGE_ALREADY_RUNNING';
+            busyErr.existingPid = existing.pid;
+            throw busyErr;
+          }
+          fs.rmSync(lockFile, { force: true });
+        } catch (readErr) {
+          if (readErr && readErr.code === 'BRIDGE_ALREADY_RUNNING') throw readErr;
+          try {
+            fs.rmSync(lockFile, { force: true });
+          } catch {
+            // ignore
+          }
+        }
+      } else {
+        throw err;
+      }
+    }
+  }
+  return { acquired: true, lockFile };
+}
+
+function releaseInstanceLock(lockFile) {
+  if (!lockFile) return;
+  try {
+    if (!fs.existsSync(lockFile)) return;
+    const existing = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+    if (!existing || Number(existing.pid) === process.pid) {
+      fs.rmSync(lockFile, { force: true });
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function startBridgeServer(options = {}) {
+  const port = options.port !== undefined ? Number(options.port) : PORT;
+  const host = HOST;
+  const token = options.token || BRIDGE_TOKEN;
+  const lockFile = options.lockFile === false ? null : options.lockFile || getDefaultLockFilePath(port);
+  const silent = options.silent !== undefined ? options.silent : process.env.CLAUDE_BRIDGE_SILENT === '1';
+
+  const logger =
+    options.logger ||
+    createBridgeLogger({
+      logDir: options.logDir || process.env.CLAUDE_BRIDGE_LOG_DIR || '',
+      secrets: [token],
+      silent,
+    });
+
+  if (lockFile) {
+    acquireInstanceLock(lockFile, port);
+  }
+
+  const bridge = createBridgeApp({
+    token,
+    logger,
+    ticketTtlMs: options.ticketTtlMs,
+  });
+  const server = http.createServer(bridge.app);
   const wss = new WebSocketServer({ server });
-  attachWebSocketServer(wss);
+  bridge.attachWebSocketServer(wss);
 
   wss.on('connection', (ws, req) => {
     const origin = req.headers.origin;
     if (origin && !isAllowedOrigin(origin)) {
-      ws.close(4003, 'Asal Dilarang');
+      ws.close(4003, 'Origin Dilarang');
       return;
     }
-    const urlObj = new URL(req.url || '/', `http://${HOST}:${PORT}`);
-    const token = urlObj.searchParams.get('token') || '';
-    if (!constantTimeTokenEquals(token)) {
+    const authHeader = String(req.headers.authorization || '');
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const xToken = String(req.headers['x-bridge-token'] || '').trim();
+    const urlObj = new URL(req.url || '/', `http://${host}:${port || 47120}`);
+    const ticket = urlObj.searchParams.get('ticket') || '';
+
+    const authorized =
+      constantTimeTokenEquals(bearer || xToken, bridge.expectedToken) ||
+      bridge.consumeStreamTicket(ticket, 'ws');
+
+    if (!authorized) {
       ws.close(4001, 'Tidak Diizinkan');
       return;
     }
@@ -2186,46 +2710,137 @@ if (require.main === module) {
       if (client.readyState === WebSocket.OPEN) client.ping();
     });
   }, 30000);
+  if (typeof heartbeatInterval.unref === 'function') heartbeatInterval.unref();
 
   wss.on('close', () => clearInterval(heartbeatInterval));
 
-  server.listen(PORT, HOST, () => {
-    console.log('==========================================================');
-    console.log(`APL-CC Local Bridge        : http://${HOST}:${PORT}`);
-    console.log(`Berkas Token Autentikasi   : ~/.claude-studio/bridge-token`);
-    console.log(`Token Autentikasi Bridge   : ${BRIDGE_TOKEN}`);
-    console.log('==========================================================');
-  });
-
-  function shutdown() {
-    for (const [, run] of activeRuns) {
-      try {
-        run.child.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
-    }
+  let shuttingDown = false;
+  function stop() {
+    if (shuttingDown) return Promise.resolve();
+    shuttingDown = true;
     clearInterval(heartbeatInterval);
-    wss.close(() => {
-      server.close(() => process.exit(0));
+    bridge.closeAllSseClients();
+    for (const [, run] of bridge.activeRuns) {
+      clearTimeout(run.timeoutTimer);
+      terminateProcessTree(run.child);
+    }
+    bridge.activeRuns.clear();
+    return new Promise((resolve) => {
+      const forceTimer = setTimeout(() => {
+        releaseInstanceLock(lockFile);
+        resolve();
+      }, 3000);
+      if (typeof forceTimer.unref === 'function') forceTimer.unref();
+
+      wss.clients.forEach((client) => {
+        try {
+          client.terminate();
+        } catch {
+          // ignore
+        }
+      });
+      wss.close(() => {
+        server.close(() => {
+          clearTimeout(forceTimer);
+          releaseInstanceLock(lockFile);
+          resolve();
+        });
+      });
     });
   }
 
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  try {
+    await new Promise((resolve, reject) => {
+      const onError = (err) => {
+        server.off('listening', onListen);
+        reject(err);
+      };
+      const onListen = () => {
+        server.off('error', onError);
+        resolve();
+      };
+      server.once('error', onError);
+      server.once('listening', onListen);
+      server.listen(port, host);
+    });
+  } catch (err) {
+    clearInterval(heartbeatInterval);
+    releaseInstanceLock(lockFile);
+    throw err;
+  }
+
+  const boundPort = server.address().port;
+  if (!silent) {
+    console.log('==========================================================');
+    console.log(`APL-CC Local Bridge        : http://${host}:${boundPort}`);
+    console.log(`File Token Autentikasi     : ${getTokenFilePath()}`);
+    console.log(`Token (disamarkan)         : ${maskToken(token)}`);
+    console.log('==========================================================');
+  }
+  logger.info('APL-CC Local Bridge aktif', { host, port: boundPort, tokenMask: maskToken(token) });
+
+  return {
+    host,
+    port: boundPort,
+    server,
+    wss,
+    bridge,
+    stop,
+  };
+}
+
+if (require.main === module) {
+  startBridgeServer()
+    .then((handle) => {
+      if (process.parentPort) {
+        process.parentPort.postMessage({ type: 'bridge:ready', host: handle.host, port: handle.port });
+        process.parentPort.on('message', (event) => {
+          const data = event && event.data ? event.data : event;
+          if (data && data.type === 'bridge:shutdown') {
+            handle.stop().finally(() => process.exit(0));
+          }
+        });
+      }
+      const onSignal = () => {
+        handle.stop().finally(() => process.exit(0));
+      };
+      process.on('SIGINT', onSignal);
+      process.on('SIGTERM', onSignal);
+    })
+    .catch((err) => {
+      const msg =
+        err && err.code === 'EADDRINUSE'
+          ? `Port ${PORT} pada ${HOST} sudah digunakan proses lain.`
+          : err instanceof Error
+            ? err.message
+            : 'Gagal memulai Local Bridge.';
+      console.error(`[APL-CC Local Bridge] ${msg}`);
+      if (process.parentPort) {
+        process.parentPort.postMessage({ type: 'bridge:error', code: err?.code || 'ERR', message: msg });
+      }
+      process.exit(1);
+    });
 }
 
 module.exports = {
   createBridgeApp,
+  startBridgeServer,
   constantTimeTokenEquals,
   isAllowedOrigin,
   resolveSafeSubpath,
+  validateWorkspaceDir,
   validateMcpServerConfig,
   parseFrontmatterMarkdown,
   serializeAgentMarkdown,
   sanitizeAgentMapDocument,
+  inspectClaudeCapabilities,
   inspectClaudeModels,
+  buildClaudeCliArgs,
+  checkCliAuthStatus,
   checkFreeLlmGatewayStatus,
   validateWindowsExePath,
+  acquireInstanceLock,
+  releaseInstanceLock,
+  resolveClaudeCli,
   BRIDGE_TOKEN,
 };

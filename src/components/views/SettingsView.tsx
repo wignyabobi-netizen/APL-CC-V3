@@ -1,24 +1,32 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
+  Activity,
   CheckCircle2,
   Cpu,
+  Database,
+  Download,
   Eye,
   EyeOff,
   FolderGit2,
   Globe,
+  Info,
   KeyRound,
   RefreshCw,
   RotateCcw,
   Save,
   Server,
   Shield,
+  ShieldCheck,
   Terminal,
+  Upload,
   XCircle,
 } from 'lucide-react';
 import { useStudio } from '../../context/StudioContext';
 import { CLAUDE_CODE_MODES, EFFORT_LEVELS } from '../../data/mockStudioData';
+import { getDesktopApi } from '../../types/desktop';
 import { AppLanguage, EffortLevel, PermissionMode } from '../../types/studio';
+import { buildStudioBackupBundle } from '../../utils/backupHelpers';
 import { ConnectionStatusDot } from '../ui/ConnectionStatusDot';
 import { AsyncButtonState, MotionButton } from '../ui/MotionButton';
 import { MotionToggle } from '../ui/MotionToggle';
@@ -52,11 +60,25 @@ export const SettingsView: React.FC = () => {
     activeWorkspace,
     selectWorkspace,
     requestConfirmation,
+    secretStorageMode,
+    setDiagnosticsModalOpen,
+    setAboutModalOpen,
+    downloadRedactedLogs,
+    exportBackupJson,
+    importBackupJson,
+    conversations,
+    customAgents,
+    agentMapDoc,
+    showToast,
   } = useStudio();
 
   const [form, setForm] = useState(settings);
   const [showBridgeToken, setShowBridgeToken] = useState(false);
   const [saveBtnState, setSaveBtnState] = useState<AsyncButtonState>('idle');
+  const [migrating, setMigrating] = useState(false);
+  const backupInputRef = useRef<HTMLInputElement>(null);
+  const isEn = language === 'en';
+  const desktopApi = getDesktopApi();
 
   useEffect(() => {
     setForm(settings);
@@ -344,6 +366,26 @@ export const SettingsView: React.FC = () => {
                     : claudeCliError || t.settings.notDetected}
                 </span>
               </div>
+              <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#262630]">
+                <span className="text-[#9C9CA8]">
+                  {isEn ? 'Secret Storage' : 'Penyimpanan Rahasia'}
+                </span>
+                <span
+                  data-testid="settings-secret-storage-mode"
+                  className="inline-flex items-center gap-1 font-mono text-[#5CE0D2]"
+                >
+                  <ShieldCheck className="w-3 h-3 shrink-0" />
+                  <span>
+                    {secretStorageMode === 'desktop-safe-storage'
+                      ? isEn
+                        ? 'OS-encrypted safeStorage'
+                        : 'Terenkripsi OS (safeStorage)'
+                      : isEn
+                        ? 'Memory only (never written to localStorage)'
+                        : 'Memori saja (tidak disimpan di localStorage)'}
+                  </span>
+                </span>
+              </div>
             </div>
           </section>
 
@@ -585,6 +627,136 @@ export const SettingsView: React.FC = () => {
                 />
               </div>
             </div>
+          </section>
+
+          {/* Maintenance, Backup & Diagnostics */}
+          <section className="rounded-lg bg-[#141418] border border-[#262630] p-4 space-y-3">
+            <div>
+              <h2 className="text-xs font-semibold text-[#F2F2F5] flex items-center gap-2">
+                <Database className="w-3.5 h-3.5 text-[#20B8A8]" />
+                <span>{isEn ? 'Maintenance & Data' : 'Pemeliharaan & Data'}</span>
+              </h2>
+              <p className="text-[11px] text-[#9C9CA8] mt-0.5">
+                {isEn
+                  ? 'Export files exclude tokens and API keys. Your native ~/.claude folder is never modified.'
+                  : 'File ekspor mengecualikan token dan API key. Folder native ~/.claude tidak pernah diubah.'}
+              </p>
+            </div>
+
+            <input
+              ref={backupInputRef}
+              type="file"
+              accept="application/json,.json"
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                if (!file) return;
+                try {
+                  const text = await file.text();
+                  const res = importBackupJson(text);
+                  if (!res.ok) {
+                    showToast(res.error || (isEn ? 'Import failed' : 'Impor gagal'), 'error');
+                  }
+                } catch {
+                  showToast(isEn ? 'Could not read file' : 'Gagal membaca file', 'error');
+                }
+              }}
+              className="hidden"
+            />
+
+            <div className="flex flex-wrap gap-2">
+              <MotionButton
+                type="button"
+                variant="teal"
+                onClick={() => setDiagnosticsModalOpen(true)}
+              >
+                <Activity className="w-3.5 h-3.5" />
+                <span>{isEn ? 'Run Diagnostics' : 'Jalankan Diagnostik'}</span>
+              </MotionButton>
+              <MotionButton
+                type="button"
+                variant="secondary"
+                onClick={() => void downloadRedactedLogs()}
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{isEn ? 'Export Redacted Logs' : 'Ekspor Log Aman'}</span>
+              </MotionButton>
+              <MotionButton
+                type="button"
+                variant="secondary"
+                onClick={() => exportBackupJson(false)}
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{isEn ? 'Export Full Backup' : 'Ekspor Backup Penuh'}</span>
+              </MotionButton>
+              <MotionButton
+                type="button"
+                variant="secondary"
+                onClick={() => exportBackupJson(true)}
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{isEn ? 'Export Settings Only' : 'Ekspor Pengaturan Saja'}</span>
+              </MotionButton>
+              <MotionButton
+                type="button"
+                variant="secondary"
+                onClick={() => backupInputRef.current?.click()}
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>{isEn ? 'Import Backup' : 'Impor Backup'}</span>
+              </MotionButton>
+              <MotionButton
+                type="button"
+                variant="ghost"
+                onClick={() => setAboutModalOpen(true)}
+              >
+                <Info className="w-3.5 h-3.5" />
+                <span>{isEn ? 'About & Updates' : 'Tentang & Update'}</span>
+              </MotionButton>
+              {desktopApi && (
+                <MotionButton
+                  type="button"
+                  variant="violet"
+                  disabled={migrating}
+                  onClick={async () => {
+                    setMigrating(true);
+                    try {
+                      const bundle = buildStudioBackupBundle({
+                        language,
+                        settings,
+                        conversations,
+                        customAgents,
+                        agentMapDoc,
+                      });
+                      const res = await desktopApi.migration.migrateFromWeb(
+                        bundle as unknown as Record<string, unknown>
+                      );
+                      if (res.ok) {
+                        showToast(
+                          isEn
+                            ? `Desktop migration complete (${res.migratedKeys ?? 0} keys).`
+                            : `Migrasi desktop selesai (${res.migratedKeys ?? 0} item).`,
+                          'success'
+                        );
+                      } else {
+                        showToast(res.error || (isEn ? 'Migration failed' : 'Migrasi gagal'), 'error');
+                      }
+                    } finally {
+                      setMigrating(false);
+                    }
+                  }}
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${migrating ? 'animate-spin' : ''}`} />
+                  <span>{isEn ? 'Migrate Web Data to Desktop' : 'Migrasi Data Web ke Desktop'}</span>
+                </MotionButton>
+              )}
+            </div>
+
+            <p className="text-[11px] text-[#6E6E7C]">
+              {isEn
+                ? 'System tray mode, auto-start on login, and desktop notifications remain disabled by default.'
+                : 'Mode system tray, auto-start saat login, dan notifikasi desktop tetap nonaktif secara default.'}
+            </p>
           </section>
         </form>
       </div>

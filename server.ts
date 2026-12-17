@@ -17,6 +17,7 @@ interface CacheEntry<T> {
   expiresAt: number;
 }
 
+const MAX_CACHE_ENTRIES = 100;
 const discoveryCache = new Map<string, CacheEntry<unknown>>();
 
 function getCached<T>(key: string, forceRefresh: boolean): { hit: boolean; data?: T; fetchedAt?: string } {
@@ -31,6 +32,14 @@ function getCached<T>(key: string, forceRefresh: boolean): { hit: boolean; data?
 
 function setCached<T>(key: string, data: T): string {
   const fetchedAt = new Date().toISOString();
+  if (discoveryCache.has(key)) {
+    discoveryCache.delete(key);
+  }
+  while (discoveryCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = discoveryCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    discoveryCache.delete(oldestKey);
+  }
   discoveryCache.set(key, {
     data,
     fetchedAt,

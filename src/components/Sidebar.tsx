@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
+  ArrowUpDown,
   Blocks,
   Check,
   ChevronsLeft,
@@ -10,11 +11,14 @@ import {
   Pencil,
   PlugZap,
   Puzzle,
+  Search,
   Settings,
   Trash2,
+  X,
 } from 'lucide-react';
 import { useStudio } from '../context/StudioContext';
 import { NavTab } from '../types/studio';
+import { ClaudeLogo } from './ui/ClaudeLogo';
 import {
   EASE_SETTLE,
   MOTION_DURATION,
@@ -29,6 +33,7 @@ export const Sidebar: React.FC = () => {
   const {
     t,
     tf,
+    language,
     activeTab,
     setActiveTab,
     sidebarCollapsed,
@@ -48,9 +53,47 @@ export const Sidebar: React.FC = () => {
   const prefersReducedMotion = useReducedMotion();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState('');
+  const [historyQuery, setHistoryQuery] = useState('');
+  const [historySort, setHistorySort] = useState<'newest' | 'oldest' | 'title'>('newest');
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1920
   );
+
+  const visibleConversations = useMemo(() => {
+    const q = historyQuery.trim().toLowerCase();
+    const filtered = q
+      ? conversations.filter((conv) => {
+          if (conv.title.toLowerCase().includes(q)) return true;
+          return conv.messages.some((m) => m.content.toLowerCase().includes(q));
+        })
+      : [...conversations];
+
+    if (historySort === 'title') {
+      filtered.sort((a, b) => a.title.localeCompare(b.title));
+    } else if (historySort === 'oldest') {
+      filtered.sort((a, b) => (a.updatedAt || a.createdAt).localeCompare(b.updatedAt || b.createdAt));
+    } else {
+      filtered.sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt));
+    }
+    return filtered;
+  }, [conversations, historyQuery, historySort]);
+
+  const cycleHistorySort = () => {
+    setHistorySort((prev) => (prev === 'newest' ? 'oldest' : prev === 'oldest' ? 'title' : 'newest'));
+  };
+
+  const sortLabel =
+    historySort === 'newest'
+      ? language === 'en'
+        ? 'Sort: Newest'
+        : 'Urutan: Terbaru'
+      : historySort === 'oldest'
+        ? language === 'en'
+          ? 'Sort: Oldest'
+          : 'Urutan: Terlama'
+        : language === 'en'
+          ? 'Sort: A–Z'
+          : 'Urutan: A–Z';
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -155,7 +198,7 @@ export const Sidebar: React.FC = () => {
               compact ? 'max-w-0 opacity-0 pointer-events-none gap-0' : 'max-w-[150px] opacity-100 gap-1.5'
             }`}
           >
-            <span className="w-2 h-2 rounded-full bg-[#FF7A1A] shrink-0" />
+            <ClaudeLogo size={16} />
             <span className="text-[11px] font-semibold tracking-tight text-[#F2F2F5] truncate">
               Claude Code
             </span>
@@ -167,7 +210,7 @@ export const Sidebar: React.FC = () => {
                 className="w-6 h-6 rounded inline-flex items-center justify-center"
                 aria-label={t.nav.compactAutoHint}
               >
-                <span className="w-2.5 h-2.5 rounded-full bg-[#FF7A1A]" />
+                <ClaudeLogo size={17} />
               </span>
             </StudioTooltip>
           ) : (
@@ -240,9 +283,50 @@ export const Sidebar: React.FC = () => {
                 <History className="w-3 h-3" />
                 {t.nav.history}
               </span>
-              <span data-testid="sidebar-history-count" className="font-mono tabular-nums">
-                {conversations.length}
-              </span>
+              <div className="inline-flex items-center gap-1.5">
+                {conversations.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={cycleHistorySort}
+                    title={sortLabel}
+                    aria-label={sortLabel}
+                    data-testid="sidebar-history-sort"
+                    className="p-0.5 rounded text-[#6E6E7C] hover:text-[#F2F2F5] hover:bg-[#1B1B22] transition-colors cursor-pointer"
+                  >
+                    <ArrowUpDown className="w-3 h-3" />
+                  </button>
+                )}
+                <span data-testid="sidebar-history-count" className="font-mono tabular-nums">
+                  {conversations.length}
+                </span>
+              </div>
+            </div>
+          )}
+
+          {!compact && conversations.length > 0 && (
+            <div className="px-0.5 pb-1">
+              <div className="relative flex items-center">
+                <Search className="w-3 h-3 text-[#6E6E7C] absolute left-2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={historyQuery}
+                  onChange={(e) => setHistoryQuery(e.target.value)}
+                  placeholder={language === 'en' ? 'Search history...' : 'Cari riwayat...'}
+                  aria-label={language === 'en' ? 'Search chat history' : 'Cari riwayat chat'}
+                  data-testid="sidebar-history-search"
+                  className="w-full bg-[#0B0B0D] border border-[#262630] focus:border-[#FF7A1A]/70 rounded pl-6 pr-6 py-1 text-[11px] text-[#F2F2F5] placeholder-[#6E6E7C] focus:outline-none transition-colors"
+                />
+                {historyQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setHistoryQuery('')}
+                    aria-label={language === 'en' ? 'Clear search' : 'Hapus pencarian'}
+                    className="absolute right-1.5 p-0.5 text-[#6E6E7C] hover:text-[#F2F2F5] cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -271,7 +355,12 @@ export const Sidebar: React.FC = () => {
                   className="space-y-0.5"
                 >
                   <AnimatePresence initial={false}>
-                {conversations.map((conv) => {
+                {!compact && visibleConversations.length === 0 && historyQuery.trim() ? (
+                  <div className="px-2 py-3 text-[11px] text-[#6E6E7C] text-center">
+                    {language === 'en' ? 'No matching chats.' : 'Tidak ada chat yang cocok.'}
+                  </div>
+                ) : null}
+                {(compact ? conversations : visibleConversations).map((conv) => {
                   const isSelected = activeTab === 'chat' && conv.id === activeConversationId;
                   const isRunning = conv.runtimeStatus === 'running';
                   const isEditing = editingId === conv.id;

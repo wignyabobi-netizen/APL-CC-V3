@@ -14,10 +14,15 @@ import {
   Bot,
   Check,
   CheckCircle2,
+  Copy,
+  Download,
   FileCode2,
+  FileText,
   Loader2,
   Maximize2,
   Minimize2,
+  Paperclip,
+  RefreshCw,
   RotateCcw,
   ShieldAlert,
   Square,
@@ -25,7 +30,15 @@ import {
 } from 'lucide-react';
 import { useStudio } from '../../context/StudioContext';
 import { CLAUDE_CODE_MODES, SLASH_COMMANDS } from '../../data/mockStudioData';
+import { getDesktopApi } from '../../types/desktop';
 import { ChatMessage } from '../../types/studio';
+import {
+  composePromptWithAttachments,
+  formatByteSize,
+  isTextAttachment,
+  PendingLocalAttachment,
+  validateAttachmentCandidate,
+} from '../../utils/attachmentHelpers';
 import {
   clampSelectionRange,
   COMPOSER_DEFAULT_LINE_HEIGHT,
@@ -33,6 +46,7 @@ import {
   getComposerDraftKey,
 } from '../../utils/composerHelpers';
 import { ConnectionStatusDot } from '../ui/ConnectionStatusDot';
+import { MessageContent } from '../ui/MessageContent';
 import { MotionButton } from '../ui/MotionButton';
 import { StudioTooltip } from '../ui/StudioTooltip';
 import {
@@ -50,12 +64,14 @@ export const ChatView: React.FC = () => {
   const {
     t,
     tf,
+    language,
     activeConversation,
     settings,
     bridgeStatus,
     claudeCliAvailable,
     customAgents,
     sendPromptToClaude,
+    retryFailedMessage,
     submitDraftPrompt,
     stopActiveRun,
     respondToPermission,
@@ -65,6 +81,8 @@ export const ChatView: React.FC = () => {
     getComposerDraftsSnapshot,
     setComposerDraft,
     setActiveTab,
+    setDiagnosticsModalOpen,
+    exportConversationMarkdown,
     selectPermissionMode,
     testLocalBridge,
     setInspectorTarget,
@@ -91,8 +109,14 @@ export const ChatView: React.FC = () => {
   const [draftAgentName, setDraftAgentName] = useState<string | null>(null);
   const [draftError, setDraftError] = useState<string | null>(null);
   const [isSubmittingDraft, setIsSubmittingDraft] = useState(false);
+  const [isSendingExisting, setIsSendingExisting] = useState(false);
+  const [attachments, setAttachments] = useState<PendingLocalAttachment[]>([]);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [retryingMsgId, setRetryingMsgId] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const restoreSelectionRafRef = useRef<number | null>(null);
   const activeDraftKeyRef = useRef(draftKey);
   activeDraftKeyRef.current = draftKey;
@@ -132,6 +156,7 @@ export const ChatView: React.FC = () => {
 
   useEffect(() => {
     setDraftError(null);
+    setAttachments([]);
     setExpandedForKey((prev) => (prev === draftKey ? prev : null));
     if (restoreSelectionRafRef.current !== null && typeof window !== 'undefined') {
       window.cancelAnimationFrame(restoreSelectionRafRef.current);
@@ -327,14 +352,140 @@ export const ChatView: React.FC = () => {
     endRef.current?.scrollIntoView({ behavior: prefersReducedMotion ? 'auto' : 'smooth' });
   }, [messages.length, pendingPermission, prefersReducedMotion]);
 
+  const addBrowserFiles = useCallback(
+    async (fileList: FileList | File[]) => {
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
+      const next: PendingLocalAttachment[] = [...attachments];
+      for (const file of files) {
+        const mimeType = file.type || 'application/octet-stream';
+        const check = validateAttachmentCandidate(
+          { name: file.name, size: file.size, mimeType },
+          next
+        );
+        if (!check.ok) {
+          showToast(tf(t.toasts.attachmentRejected, { reason: check.reason }), 'warning');
+          continue;
+        }
+        const textFile = isTextAttachment(file.name, mimeType);
+        let textContent: string | undefined;
+        if (textFile) {
+          try {
+            textContent = await file.text();
+          } catch {
+            textContent = undefined;
+          }
+        }
+        next.push({
+          id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          name: file.name,
+          size: file.size,
+          mimeType,
+          isText: textFile,
+          textContent,
+        });
+      }
+      setAttachments(next);
+    },
+    [attachments, showToast, t.toasts.attachmentRejected, tf]
+  );
+
+  const handlePickFiles = useCallback(async () => {
+    const desktop = getDesktopApi();
+    if (desktop) {
+      try {
+        const picked = await desktop.dialog.pickLocalFiles({ multiple: true });
+        if (!picked || picked.length === 0) return;
+        const next: PendingLocalAttachment[] = [...attachments];
+        for (const item of picked) {
+          const check = validateAttachmentCandidate(
+            { name: item.name, size: item.size, mimeType: item.mimeType || 'application/octet-stream' },
+            next
+          );
+          if (!check.ok) {
+            showToast(tf(t.toasts.attachmentRejected, { reason: check.reason }), 'warning');
+            continue;
+          }
+          next.push({
+            id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            name: item.name,
+            size: item.size,
+            mimeType: item.mimeType || 'application/octet-stream',
+            localPath: item.path,
+            isText: isTextAttachment(item.name, item.mimeType || ''),
+            textContent: item.textContent,
+          });
+        }
+        setAttachments(next);
+      } catch {
+        // Ignore cancelled desktop picker
+      }
+      return;
+    }
+    fileInputRef.current?.click();
+  }, [attachments, showToast, t.toasts.attachmentRejected, tf]);
+
+  const handleCopyMessage = useCallback(
+    async (msg: ChatMessage) => {
+      const text = msg.codeBlock?.code
+        ? `${msg.content ? `${msg.content}\n\n` : ''}\`\`\`${msg.codeBlock.language || ''}\n${msg.codeBlock.code}\n\`\`\``
+        : msg.content;
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        setCopiedMsgId(msg.id);
+        showToast(t.toasts.copied, 'info');
+        window.setTimeout(() => {
+          setCopiedMsgId((prev) => (prev === msg.id ? null : prev));
+        }, 1500);
+      } catch {
+        // Ignore clipboard failure
+      }
+    },
+    [showToast, t.toasts.copied]
+  );
+
+  const handleRetryMessage = useCallback(
+    async (convId: string, msgId: string) => {
+      if (!convId || isRunning || isSendingExisting || retryingMsgId) return;
+      setRetryingMsgId(msgId);
+      setDraftError(null);
+      try {
+        const res = await retryFailedMessage(convId, msgId);
+        if (!res.ok && res.error) {
+          setDraftError(res.error);
+        }
+      } finally {
+        setRetryingMsgId(null);
+      }
+    },
+    [isRunning, isSendingExisting, retryingMsgId, retryFailedMessage]
+  );
+
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
     const trimmed = input.trim();
-    if (!trimmed || isRunning || isSubmittingDraft) return;
+    if ((!trimmed && attachments.length === 0) || isRunning || isSubmittingDraft || isSendingExisting) {
+      return;
+    }
     const targetDraftKey = draftKey;
     const targetConversation = activeConversation;
+    const currentAttachments = [...attachments];
+    const attachmentMeta = currentAttachments.map(({ name, size, mimeType }) => ({
+      name,
+      size,
+      mimeType,
+    }));
+    const effectiveDisplay =
+      trimmed ||
+      (language === 'en'
+        ? `Attached ${currentAttachments.length} local file(s)`
+        : `Melampirkan ${currentAttachments.length} file lokal`);
+    const composedPrompt = composePromptWithAttachments(effectiveDisplay, currentAttachments);
+
     const clearSubmittedDraft = () => {
       setComposerDraft(targetDraftKey, '');
+      setAttachments([]);
       setExpandedForKey((prev) => (prev === targetDraftKey ? null : prev));
     };
 
@@ -362,6 +513,7 @@ export const ChatView: React.FC = () => {
       }
       if (cmd === '/doctor') {
         clearSubmittedDraft();
+        setDiagnosticsModalOpen(true);
         await testLocalBridge();
         return;
       }
@@ -379,10 +531,20 @@ export const ChatView: React.FC = () => {
           clearSubmittedDraft();
           return;
         }
-        clearSubmittedDraft();
-        await sendPromptToClaude(targetConversation.id, t.chat.compactPromptText, {
-          overrideConv: targetConversation,
-        });
+        setIsSendingExisting(true);
+        setDraftError(null);
+        try {
+          const res = await sendPromptToClaude(targetConversation.id, t.chat.compactPromptText, {
+            overrideConv: targetConversation,
+          });
+          if (res.ok) {
+            clearSubmittedDraft();
+          } else if (res.error) {
+            setDraftError(res.error);
+          }
+        } finally {
+          setIsSendingExisting(false);
+        }
         return;
       }
     }
@@ -391,8 +553,10 @@ export const ChatView: React.FC = () => {
       setIsSubmittingDraft(true);
       setDraftError(null);
       try {
-        const result = await submitDraftPrompt(trimmed, {
+        const result = await submitDraftPrompt(composedPrompt, {
           requestedAgentName: draftAgentName,
+          displayContent: effectiveDisplay,
+          attachments: attachmentMeta.length > 0 ? attachmentMeta : undefined,
         });
         if (result.ok) {
           clearSubmittedDraft();
@@ -407,10 +571,22 @@ export const ChatView: React.FC = () => {
       return;
     }
 
-    clearSubmittedDraft();
-    await sendPromptToClaude(targetConversation.id, trimmed, {
-      overrideConv: targetConversation,
-    });
+    setIsSendingExisting(true);
+    setDraftError(null);
+    try {
+      const res = await sendPromptToClaude(targetConversation.id, composedPrompt, {
+        overrideConv: targetConversation,
+        displayContent: effectiveDisplay,
+        attachments: attachmentMeta.length > 0 ? attachmentMeta : undefined,
+      });
+      if (res.ok) {
+        clearSubmittedDraft();
+      } else if (res.error) {
+        setDraftError(res.error);
+      }
+    } finally {
+      setIsSendingExisting(false);
+    }
   };
 
   return (
@@ -651,30 +827,99 @@ export const ChatView: React.FC = () => {
                         </div>
                       )}
 
-                      {msg.content ? (
-                        <div
-                          className={`text-sm leading-relaxed whitespace-pre-wrap break-words ${
-                            msg.isError
-                              ? 'text-[#FCA5A5] bg-[#241313] border border-[#6E2727] rounded-lg px-3.5 py-2.5'
-                              : ''
-                          }`}
-                        >
-                          {msg.content}
-                          {!isUser && isRunning && isLast && (
-                            <motion.span
-                              aria-hidden="true"
-                              animate={
-                                prefersReducedMotion
-                                  ? { opacity: 1 }
-                                  : { opacity: [1, 0.2, 1] }
+                      {msg.attachments && msg.attachments.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {msg.attachments.map((att, attIdx) => (
+                            <span
+                              key={`${msg.id}-att-${attIdx}`}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#141418] border border-[#262630] text-[10px] font-mono text-[#9C9CA8] max-w-[220px]"
+                            >
+                              <FileText className="w-3 h-3 text-[#FF7A1A] shrink-0" />
+                              <span className="truncate">{att.name}</span>
+                              <span className="text-[#6E6E7C] shrink-0">
+                                {formatByteSize(att.size)}
+                              </span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {msg.content || msg.codeBlock?.code ? (
+                        <div className="group/msg space-y-1.5">
+                          <div
+                            className={`text-sm leading-relaxed break-words ${
+                              msg.isError
+                                ? 'text-[#FCA5A5] bg-[#241313] border border-[#6E2727] rounded-lg px-3.5 py-2.5'
+                                : ''
+                            }`}
+                          >
+                            <MessageContent
+                              content={msg.content}
+                              codeBlock={msg.codeBlock}
+                              copyLabel="Copy"
+                              copiedLabel={language === 'en' ? 'Copied' : 'Disalin'}
+                              onCopied={() => showToast(t.toasts.copied, 'info')}
+                              trailingCursor={
+                                !isUser && isRunning && isLast ? (
+                                  <motion.span
+                                    aria-hidden="true"
+                                    animate={
+                                      prefersReducedMotion
+                                        ? { opacity: 1 }
+                                        : { opacity: [1, 0.2, 1] }
+                                    }
+                                    transition={{
+                                      duration: 0.9,
+                                      repeat: prefersReducedMotion ? 0 : Infinity,
+                                      ease: 'easeInOut',
+                                    }}
+                                    className="inline-block w-1.5 h-4 ml-1 align-middle bg-[#FF7A1A]"
+                                  />
+                                ) : undefined
                               }
-                              transition={{
-                                duration: 0.9,
-                                repeat: prefersReducedMotion ? 0 : Infinity,
-                                ease: 'easeInOut',
-                              }}
-                              className="inline-block w-1.5 h-4 ml-1 align-middle bg-[#FF7A1A]"
                             />
+                          </div>
+
+                          {(!isRunning || !isLast) && (
+                            <div
+                              className={`flex items-center gap-1.5 ${
+                                isUser ? 'justify-end' : 'justify-start'
+                              } opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100 ${
+                                msg.isError ? 'opacity-100' : ''
+                              } transition-opacity duration-150`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyMessage(msg)}
+                                aria-label={language === 'en' ? 'Copy message' : 'Salin pesan'}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] text-[#9C9CA8] hover:text-[#F2F2F5] hover:bg-[#1B1B22] transition-colors cursor-pointer"
+                              >
+                                {copiedMsgId === msg.id ? (
+                                  <>
+                                    <Check className="w-3 h-3 text-[#20B8A8]" />
+                                    <span>{language === 'en' ? 'Copied' : 'Disalin'}</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3 h-3" />
+                                    <span>Copy</span>
+                                  </>
+                                )}
+                              </button>
+                              {!isUser && msg.isError && convId && (
+                                <button
+                                  type="button"
+                                  disabled={isRunning || isSendingExisting || retryingMsgId === msg.id}
+                                  onClick={() => void handleRetryMessage(convId, msg.id)}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] bg-[#3A1919]/70 hover:bg-[#4E2020] border border-[#6E2727] text-[#FCA5A5] transition-colors cursor-pointer disabled:opacity-50"
+                                >
+                                  <RefreshCw
+                                    className={`w-3 h-3 ${retryingMsgId === msg.id ? 'animate-spin' : ''}`}
+                                  />
+                                  <span>{language === 'en' ? 'Retry' : 'Coba lagi'}</span>
+                                </button>
+                              )}
+                            </div>
                           )}
                         </div>
                       ) : (
@@ -853,10 +1098,92 @@ export const ChatView: React.FC = () => {
             )}
           </AnimatePresence>
 
+          <AnimatePresence initial={false}>
+            {draftError && activeConversation && (
+              <motion.div
+                key="chat-existing-error-banner"
+                role="alert"
+                data-testid="chat-send-error"
+                {...getBannerMotion(prefersReducedMotion)}
+                className="mb-2 rounded-lg bg-[#241313] border border-[#6E2727] px-3 py-2 flex items-start justify-between gap-2 text-xs text-[#FCA5A5]"
+              >
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#F87171]" />
+                  <span className="leading-relaxed break-words">{draftError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDraftError(null)}
+                  aria-label={t.chat.draftErrorDismiss}
+                  className="p-0.5 rounded text-[#FCA5A5]/80 hover:text-[#FCA5A5] hover:bg-[#3A1919] transition-colors cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            onChange={(e) => {
+              if (e.target.files) {
+                void addBrowserFiles(e.target.files);
+                e.target.value = '';
+              }
+            }}
+            className="hidden"
+          />
+
           <form
             onSubmit={handleSubmit}
-            className="rounded-xl bg-[#141418] border border-[#262630] focus-within:border-[#FF7A1A]/70 transition-colors duration-150 p-2.5"
+            onDragOver={(e) => {
+              e.preventDefault();
+              if (!isDraggingFiles) setIsDraggingFiles(true);
+            }}
+            onDragLeave={(e) => {
+              if (e.currentTarget === e.target) setIsDraggingFiles(false);
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              setIsDraggingFiles(false);
+              if (e.dataTransfer?.files?.length) {
+                void addBrowserFiles(e.dataTransfer.files);
+              }
+            }}
+            className={`rounded-xl bg-[#141418] border transition-colors duration-150 p-2.5 ${
+              isDraggingFiles
+                ? 'border-[#FF7A1A] bg-[#1A1614]'
+                : 'border-[#262630] focus-within:border-[#FF7A1A]/70'
+            }`}
           >
+            {attachments.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 px-1 pb-2">
+                {attachments.map((att) => (
+                  <span
+                    key={att.id}
+                    className="inline-flex items-center gap-1.5 pl-2 pr-1 py-0.5 rounded-md bg-[#1B1B22] border border-[#262630] text-[11px] font-mono text-[#E4E4EC] max-w-[240px]"
+                  >
+                    <FileText className="w-3 h-3 text-[#FF7A1A] shrink-0" />
+                    <span className="truncate">{att.name}</span>
+                    <span className="text-[10px] text-[#6E6E7C] shrink-0">
+                      {formatByteSize(att.size)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAttachments((prev) => prev.filter((item) => item.id !== att.id))
+                      }
+                      aria-label={language === 'en' ? `Remove ${att.name}` : `Hapus ${att.name}`}
+                      className="p-0.5 rounded text-[#9C9CA8] hover:text-white hover:bg-[#262630] cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
             <textarea
               ref={textareaRef}
               rows={2}
@@ -976,6 +1303,40 @@ export const ChatView: React.FC = () => {
                   )}
                 </AnimatePresence>
 
+                <StudioTooltip
+                  content={language === 'en' ? 'Attach local file' : 'Lampirkan file lokal'}
+                  side="top"
+                >
+                  <motion.button
+                    type="button"
+                    whileTap={prefersReducedMotion ? undefined : { scale: 0.9 }}
+                    onClick={() => void handlePickFiles()}
+                    aria-label={language === 'en' ? 'Attach local file' : 'Lampirkan file lokal'}
+                    data-testid="chat-attach-btn"
+                    className="p-1.5 rounded-md text-[#6E6E7C] hover:text-[#F2F2F5] hover:bg-[#1B1B22] transition-colors cursor-pointer"
+                  >
+                    <Paperclip className="w-3.5 h-3.5" />
+                  </motion.button>
+                </StudioTooltip>
+
+                {messages.length > 0 && activeConversation && (
+                  <StudioTooltip
+                    content={language === 'en' ? 'Export Markdown' : 'Ekspor Markdown'}
+                    side="top"
+                  >
+                    <motion.button
+                      type="button"
+                      whileTap={prefersReducedMotion ? undefined : { scale: 0.9 }}
+                      onClick={() => exportConversationMarkdown(activeConversation.id)}
+                      aria-label={language === 'en' ? 'Export Markdown' : 'Ekspor Markdown'}
+                      data-testid="chat-export-md-btn"
+                      className="p-1.5 rounded-md text-[#6E6E7C] hover:text-[#F2F2F5] hover:bg-[#1B1B22] transition-colors cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                    </motion.button>
+                  </StudioTooltip>
+                )}
+
                 {messages.length > 0 && !isRunning && activeConversation && (
                   <StudioTooltip content={t.chat.clearContext} side="top">
                     <motion.button
@@ -1011,17 +1372,27 @@ export const ChatView: React.FC = () => {
                     <motion.button
                       key="send-btn"
                       type="submit"
-                      disabled={!input.trim() || isSubmittingDraft}
+                      disabled={
+                        (!input.trim() && attachments.length === 0) ||
+                        isSubmittingDraft ||
+                        isSendingExisting
+                      }
                       initial={prefersReducedMotion ? { opacity: 1 } : { opacity: 0, scale: 0.94 }}
                       animate={{ opacity: 1, scale: 1 }}
                       exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.94 }}
                       whileHover={
-                        prefersReducedMotion || !input.trim() || isSubmittingDraft
+                        prefersReducedMotion ||
+                        (!input.trim() && attachments.length === 0) ||
+                        isSubmittingDraft ||
+                        isSendingExisting
                           ? undefined
                           : { scale: 1.05 }
                       }
                       whileTap={
-                        prefersReducedMotion || !input.trim() || isSubmittingDraft
+                        prefersReducedMotion ||
+                        (!input.trim() && attachments.length === 0) ||
+                        isSubmittingDraft ||
+                        isSendingExisting
                           ? undefined
                           : { scale: 0.94 }
                       }
@@ -1030,7 +1401,7 @@ export const ChatView: React.FC = () => {
                       title={tf(t.chat.sendPromptTitle, { mode: activeModeLabel })}
                       className="p-1.5 rounded-md bg-[#FF7A1A] hover:bg-[#FF8E3D] text-[#0B0B0D] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
                     >
-                      {isSubmittingDraft ? (
+                      {isSubmittingDraft || isSendingExisting ? (
                         <Loader2 className="w-4 h-4 animate-spin" />
                       ) : (
                         <ArrowUp className="w-4 h-4" />

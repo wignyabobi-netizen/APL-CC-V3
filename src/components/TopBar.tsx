@@ -39,7 +39,10 @@ export const TopBar: React.FC = () => {
     freeLlmGatewayStatus,
     openFreeLlmApp,
     setFreeLlmModalOpen,
+    setDiagnosticsModalOpen,
+    setAboutModalOpen,
     setActiveTab,
+    language,
   } = useStudio();
 
   const prefersReducedMotion = useReducedMotion();
@@ -377,6 +380,29 @@ export const TopBar: React.FC = () => {
                   >
                     <Settings className="w-3.5 h-3.5" />
                   </motion.button>
+                </div>
+
+                <div className="pt-2 border-t border-[#262630] flex items-center justify-between gap-2 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPopoverOpen(false);
+                      setDiagnosticsModalOpen(true);
+                    }}
+                    className="text-[#9C9CA8] hover:text-[#F2F2F5] transition-colors cursor-pointer"
+                  >
+                    {language === 'en' ? 'Connection Diagnostics' : 'Diagnostik Koneksi'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPopoverOpen(false);
+                      setAboutModalOpen(true);
+                    }}
+                    className="text-[#9C9CA8] hover:text-[#F2F2F5] transition-colors cursor-pointer"
+                  >
+                    {language === 'en' ? 'About v3.0.0' : 'Tentang v3.0.0'}
+                  </button>
                 </div>
               </motion.div>
             )}

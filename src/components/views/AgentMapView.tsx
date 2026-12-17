@@ -156,6 +156,7 @@ export const AgentMapView: React.FC = () => {
     agentsSyncing,
     bridgeStatus,
     inspectorTarget,
+    setInspectorTarget,
     freeLlmModalOpen,
     refreshAgents,
     saveAgentProfile,
@@ -165,6 +166,7 @@ export const AgentMapView: React.FC = () => {
     exportAgentsJson,
     agentMapDoc,
     agentMapSyncing,
+    agentMapSaveStatus,
     agentMapError,
     agentMapConflict,
     agentMapCanUndo,
@@ -862,8 +864,14 @@ export const AgentMapView: React.FC = () => {
           { pushUndo: false }
         );
       }
-      await saveAgentMapExplicit();
-      setSaveGraphState('success');
+      const savedToServer = await saveAgentMapExplicit();
+      if (savedToServer) {
+        setSaveGraphState('success');
+      } else if (bridgeStatus !== 'connected') {
+        setSaveGraphState('idle');
+      } else {
+        setSaveGraphState('error');
+      }
     } catch {
       setSaveGraphState('error');
     } finally {
@@ -873,6 +881,7 @@ export const AgentMapView: React.FC = () => {
     }
   }, [
     attachedAgentIdSet,
+    bridgeStatus,
     commitAgentMapChange,
     saveAgentMapExplicit,
     selectedSession,
@@ -1459,16 +1468,29 @@ export const AgentMapView: React.FC = () => {
               prev.includes(clickedNode.nodeId) ? prev : [...prev, clickedNode.nodeId]
             );
           } else {
-            // Direct 2-click workflow connection inside Session Workspace (NO modal, NO FocusPopup, NO Connect Mode)
-            if (!connectSourceNodeId) {
+            // Preserve 2-click workflow connection when a source is active;
+            // otherwise clicking an agent node opens FocusPopup anchored near the node.
+            if (connectSourceNodeId) {
+              if (connectSourceNodeId === clickedNode.nodeId) {
+                clearConnectSource();
+                setSelectedNodeIds([clickedNode.nodeId]);
+              } else {
+                void createDirectWorkflowConnection(connectSourceNodeId, clickedNode.nodeId);
+              }
+            } else if (clickedNode.kind === 'agent' && clickedNode.refId) {
+              setSelectedNodeIds([clickedNode.nodeId]);
+              const escaped =
+                typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+                  ? CSS.escape(clickedNode.nodeId)
+                  : clickedNode.nodeId.replace(/"/g, '\\"');
+              const nodeEl = document.querySelector(
+                `[data-graph-node="${escaped}"]`
+              ) as HTMLElement | null;
+              setInspectorTarget({ kind: 'agent', agentId: clickedNode.refId }, nodeEl, nodeEl);
+            } else {
               setConnectSourceNodeId(clickedNode.nodeId);
               setConnectSourceOrigin('mouse');
               setSelectedNodeIds([clickedNode.nodeId]);
-            } else if (connectSourceNodeId === clickedNode.nodeId) {
-              clearConnectSource();
-              setSelectedNodeIds([clickedNode.nodeId]);
-            } else {
-              void createDirectWorkflowConnection(connectSourceNodeId, clickedNode.nodeId);
             }
           }
           return;
@@ -1501,6 +1523,7 @@ export const AgentMapView: React.FC = () => {
     createDirectWorkflowConnection,
     nodeMap,
     selectedNodeIds,
+    setInspectorTarget,
     viewport.zoom,
   ]);
 
@@ -2031,6 +2054,38 @@ export const AgentMapView: React.FC = () => {
             <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#1B1B22] border border-[#262630] text-[10px] text-[#9C9CA8]">
               <RefreshCw className="w-2.5 h-2.5 animate-spin text-[#FF7A1A]" />
               <span>{t.agentMap.loadingGraph}</span>
+            </span>
+          )}
+
+          {selectedSession && !agentMapSyncing && (
+            <span
+              data-testid="agent-map-save-status"
+              data-status={agentMapSaveStatus}
+              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-mono ${
+                agentMapSaveStatus === 'saved'
+                  ? 'bg-[#20B8A8]/10 border-[#20B8A8]/35 text-[#5CE0D2]'
+                  : agentMapSaveStatus === 'pending-sync'
+                    ? 'bg-[#FF7A1A]/10 border-[#FF7A1A]/40 text-[#FFB074]'
+                    : agentMapSaveStatus === 'conflict'
+                      ? 'bg-[#F59E0B]/15 border-[#F59E0B]/50 text-[#FCD34D]'
+                      : 'bg-[#3A1919]/60 border-[#6E2727] text-[#FCA5A5]'
+              }`}
+            >
+              {agentMapSaveStatus === 'saved'
+                ? language === 'en'
+                  ? 'Saved'
+                  : 'Tersimpan'
+                : agentMapSaveStatus === 'pending-sync'
+                  ? language === 'en'
+                    ? 'Pending Sync'
+                    : 'Menunggu Sinkron'
+                  : agentMapSaveStatus === 'conflict'
+                    ? language === 'en'
+                      ? 'Conflict'
+                      : 'Konflik'
+                    : language === 'en'
+                      ? 'Failed'
+                      : 'Gagal'}
             </span>
           )}
 
@@ -3071,47 +3126,71 @@ export const AgentMapView: React.FC = () => {
                       </span>
                     </div>
 
-                    {isConnectSource ? (
-                      <span className="px-1.5 py-0.5 rounded bg-[#FF7A1A]/20 border border-[#FF7A1A]/60 text-[9px] font-mono font-semibold text-[#FF9A4D] shrink-0">
-                        {t.agentMap.connectSourceBadge}
-                      </span>
-                    ) : node.kind === 'session' ? (
-                      renderSessionStatusBadge(node.runtimeStatus)
-                    ) : node.kind === 'subagent' ? (
-                      node.subagentStatus === 'running' ? (
-                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-mono bg-[#FF7A1A]/15 text-[#FF7A1A] shrink-0">
-                          <ConnectionStatusDot sizeClass="w-1.5 h-1.5" status="running" />
-                          <span>{t.agentMap.badgeRunning}</span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {!isConnectSource && (
+                        <button
+                          type="button"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (connectSourceNodeId && connectSourceNodeId !== node.nodeId) {
+                              void createDirectWorkflowConnection(connectSourceNodeId, node.nodeId);
+                            } else {
+                              setConnectSourceNodeId(node.nodeId);
+                              setConnectSourceOrigin('mouse');
+                              setSelectedNodeIds([node.nodeId]);
+                            }
+                          }}
+                          title={language === 'en' ? 'Connect workflow' : 'Hubungkan koneksi'}
+                          aria-label={language === 'en' ? `Connect from ${node.title}` : `Hubungkan dari ${node.title}`}
+                          className="p-0.5 rounded text-[#6E6E7C] hover:text-[#FF7A1A] hover:bg-[#262630] transition-colors cursor-pointer"
+                        >
+                          <Link2 className="w-3 h-3" />
+                        </button>
+                      )}
+                      {isConnectSource ? (
+                        <span className="px-1.5 py-0.5 rounded bg-[#FF7A1A]/20 border border-[#FF7A1A]/60 text-[9px] font-mono font-semibold text-[#FF9A4D] shrink-0">
+                          {t.agentMap.connectSourceBadge}
                         </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-mono bg-[#20B8A8]/15 text-[#5CE0D2] shrink-0">
-                          <span className="w-1.5 h-1.5 rounded-full bg-[#20B8A8] shrink-0" />
-                          <span>{t.agentMap.badgeCompleted}</span>
-                        </span>
-                      )
-                    ) : matchedAgent ? (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void toggleAgentEnabled(matchedAgent);
-                        }}
-                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-mono shrink-0 border transition-colors duration-150 cursor-pointer ${
-                          matchedAgent.enabled
-                            ? 'bg-[#20B8A8]/15 border-[#20B8A8]/40 text-[#5CE0D2] hover:bg-[#20B8A8]/25'
-                            : 'bg-[#1B1B22] border-[#262630] text-[#6E6E7C] hover:text-[#9C9CA8]'
-                        }`}
-                      >
-                        <span
-                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                            matchedAgent.enabled ? 'bg-[#20B8A8]' : 'bg-[#6E6E7C]'
+                      ) : node.kind === 'session' ? (
+                        renderSessionStatusBadge(node.runtimeStatus)
+                      ) : node.kind === 'subagent' ? (
+                        node.subagentStatus === 'running' ? (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-mono bg-[#FF7A1A]/15 text-[#FF7A1A] shrink-0">
+                            <ConnectionStatusDot sizeClass="w-1.5 h-1.5" status="running" />
+                            <span>{t.agentMap.badgeRunning}</span>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-mono bg-[#20B8A8]/15 text-[#5CE0D2] shrink-0">
+                            <span className="w-1.5 h-1.5 rounded-full bg-[#20B8A8] shrink-0" />
+                            <span>{t.agentMap.badgeCompleted}</span>
+                          </span>
+                        )
+                      ) : matchedAgent ? (
+                        <button
+                          type="button"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void toggleAgentEnabled(matchedAgent);
+                          }}
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-mono shrink-0 border transition-colors duration-150 cursor-pointer ${
+                            matchedAgent.enabled
+                              ? 'bg-[#20B8A8]/15 border-[#20B8A8]/40 text-[#5CE0D2] hover:bg-[#20B8A8]/25'
+                              : 'bg-[#1B1B22] border-[#262630] text-[#6E6E7C] hover:text-[#9C9CA8]'
                           }`}
-                        />
-                        <span>
-                          {matchedAgent.enabled ? t.agentMap.badgeEnabled : t.agentMap.badgeDisabled}
-                        </span>
-                      </button>
-                    ) : null}
+                        >
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                              matchedAgent.enabled ? 'bg-[#20B8A8]' : 'bg-[#6E6E7C]'
+                            }`}
+                          />
+                          <span>
+                            {matchedAgent.enabled ? t.agentMap.badgeEnabled : t.agentMap.badgeDisabled}
+                          </span>
+                        </button>
+                      ) : null}
+                    </div>
                   </div>
 
                   {/* Compact Structured Info Table (replaces FocusPopup on click) */}

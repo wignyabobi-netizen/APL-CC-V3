@@ -1,0 +1,64 @@
+name: APL-CC-V3 CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  verify-ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install root dependencies
+        run: npm install --no-audit --no-fund
+      - name: Install Local Bridge dependencies
+        run: npm --prefix local-bridge ci --no-audit --no-fund
+      - name: Type-check web and Electron
+        run: |
+          npm run lint
+          npx tsc -p tsconfig.electron.json --noEmit
+      - name: Run unit, security, migration, and contract tests
+        run: npm test
+      - name: Run Local Bridge integration tests
+        run: npm run test:bridge
+      - name: Build web and Electron desktop bundles
+        run: npm run build:desktop
+      - name: Install Playwright Chromium and run E2E
+        run: |
+          npx playwright install --with-deps chromium
+          npm run test:e2e
+
+  verify-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install root dependencies
+        run: npm install --no-audit --no-fund
+      - name: Install Local Bridge dependencies
+        run: npm --prefix local-bridge ci --no-audit --no-fund
+      - name: Type-check web and Electron
+        run: |
+          npm run lint
+          npx tsc -p tsconfig.electron.json --noEmit
+      - name: Run tests (including Windows process checks)
+        run: |
+          npm test
+          npm run test:bridge
+      - name: Build unsigned Windows NSIS installer
+        run: npm run package:win
+      - name: Upload NSIS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apl-cc-v3-win-nsis-unsigned
+          path: release/*.exe
+          if-no-files-found: warn

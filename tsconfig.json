@@ -24,5 +24,14 @@
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  "exclude": ["dist"]
+  "exclude": [
+    "dist",
+    "dist-electron",
+    "release",
+    "playwright-report",
+    "test-results",
+    "electron",
+    "tests",
+    "playwright.config.ts"
+  ]
 }

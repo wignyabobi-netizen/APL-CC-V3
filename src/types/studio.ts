@@ -34,16 +34,55 @@ export type PermissionMode =
 
 export type EffortLevel = 'low' | 'medium' | 'high' | 'max';
 
+export type AgentMapSaveStatus = 'saved' | 'pending-sync' | 'conflict' | 'failed';
+
 export interface BridgeCapabilities {
+  printFlag?: boolean;
   outputStreamJson: boolean;
   inputStreamJson: boolean;
   includePartialMessages: boolean;
   verbose: boolean;
   resume: boolean;
   permissionMode: boolean;
+  effortFlag?: boolean;
+  modelFlag?: boolean;
+  bareFlag?: boolean;
   agentFlag: boolean;
   pluginSubcommand: boolean;
   mcpSubcommand: boolean;
+}
+
+export interface BridgeDiagnosticsReport {
+  timestamp: string;
+  platform: string;
+  arch: string;
+  nodeVersion: string;
+  host: string;
+  port: number;
+  tokenConfigured: boolean;
+  tokenMask: string;
+  cli: {
+    available: boolean;
+    version: string | null;
+    executablePath: string | null;
+    kind: string;
+    error: string | null;
+    checkedLocations: string[];
+    flags: BridgeCapabilities;
+  };
+  cliAuth: {
+    configured: boolean;
+    method: string;
+  };
+  workspace: {
+    valid: boolean;
+    resolved: string | null;
+    error: string | null;
+  };
+  effortLevel: string | null;
+  ultraCodeActive: boolean;
+  activeModel: string | null;
+  activeRuns: number;
 }
 
 export interface ClaudeCodeModeDefinition {
@@ -121,12 +160,20 @@ export interface ChatCodeBlock {
   code: string;
 }
 
+export interface ChatAttachmentMeta {
+  name: string;
+  size: number;
+  mimeType: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'system';
   timestamp: string;
   content: string;
   isError?: boolean;
+  retryPrompt?: string;
+  attachments?: ChatAttachmentMeta[];
   codeBlock?: ChatCodeBlock;
   toolTrace?: ToolTraceItem[];
   fileChanges?: FileChangeRecord[];

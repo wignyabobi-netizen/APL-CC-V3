@@ -588,6 +588,9 @@ export const en: TranslationDictionary = {
     undoneGraphAction: 'Last graph change undone',
     redoneGraphAction: 'Graph change redone',
     graphSaved: 'Agent Map layout and connections saved',
+    graphSavedLocalPending: 'Saved locally — will sync to Local Bridge when connected',
+    graphConflict: 'Agent Map version conflict detected on disk',
+    graphSaveFailed: 'Failed to save Agent Map to Local Bridge',
     connectionCreated: 'Workflow connection created: {{from}} -> {{to}}',
     connectionDeleted: 'Workflow connection deleted',
     freeLlmOpened: 'FreeLLMAPI app launched / focused',
@@ -599,6 +602,12 @@ export const en: TranslationDictionary = {
     conversationRenamed: 'Renamed to "{{title}}"',
     conversationDeleted: 'Conversation deleted',
     conversationDeleteStorageErr: 'Failed to delete conversation from storage',
+    copied: 'Copied to clipboard',
+    logsExported: 'Redacted diagnostic logs exported',
+    backupExported: 'Backup exported (secrets excluded)',
+    backupImported: 'Backup restored successfully',
+    markdownExported: 'Conversation exported to Markdown',
+    attachmentRejected: 'Attachment skipped: {{reason}}',
   },
 
   runtime: {
