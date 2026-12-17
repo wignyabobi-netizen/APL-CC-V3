@@ -52,6 +52,10 @@ import {
   type TranslationDictionary,
 } from '../i18n';
 import {
+  ComposerDraftMap,
+  setComposerDraftValue,
+} from '../utils/composerHelpers';
+import {
   agentNodeId,
   buildMultiAgentClipboardBundle,
   buildSingleAgentClipboardBundle,
@@ -278,6 +282,9 @@ export interface StudioContextValue {
   deleteConversation: (convId: string) => void;
   clearConversationContext: (convId: string) => void;
   setConversationRequestedAgent: (convId: string, agentName: string | null) => void;
+  subscribeComposerDrafts: (listener: () => void) => () => void;
+  getComposerDraftsSnapshot: () => ComposerDraftMap;
+  setComposerDraft: (sessionKey: string, value: string) => void;
   // Execution & Bridge controls
   sendPromptToClaude: (
     convId: string,
@@ -535,6 +542,24 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
   const agentMapSaveSeqRef = useRef(0);
   const deletedConversationIdsRef = useRef<Set<string>>(new Set());
   const sendAbortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const composerDraftsRef = useRef<ComposerDraftMap>({});
+  const composerDraftListenersRef = useRef<Set<() => void>>(new Set());
+
+  const subscribeComposerDrafts = useCallback((listener: () => void) => {
+    composerDraftListenersRef.current.add(listener);
+    return () => {
+      composerDraftListenersRef.current.delete(listener);
+    };
+  }, []);
+
+  const getComposerDraftsSnapshot = useCallback(() => composerDraftsRef.current, []);
+
+  const setComposerDraft = useCallback((sessionKey: string, value: string) => {
+    const next = setComposerDraftValue(composerDraftsRef.current, sessionKey, value);
+    if (next === composerDraftsRef.current) return;
+    composerDraftsRef.current = next;
+    composerDraftListenersRef.current.forEach((listener) => listener());
+  }, []);
   const commitAgentMapChangeRef = useRef<
     | ((
         updater: (prev: AgentMapDocument) => AgentMapDocument,
@@ -3142,9 +3167,10 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
         );
       }
 
+      setComposerDraft(convId, '');
       showToast(tRef.current.toasts.conversationDeleted, 'info');
     },
-    [bridgeFetch, bridgeStatus, closeInspector, commitAgentMapChange, showToast]
+    [bridgeFetch, bridgeStatus, closeInspector, commitAgentMapChange, setComposerDraft, showToast]
   );
 
   const clearConversationContext = useCallback(
@@ -3910,6 +3936,9 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({
         deleteConversation,
         clearConversationContext,
         setConversationRequestedAgent,
+        subscribeComposerDrafts,
+        getComposerDraftsSnapshot,
+        setComposerDraft,
         sendPromptToClaude,
         submitDraftPrompt,
         stopActiveRun,

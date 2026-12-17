@@ -139,6 +139,10 @@ export const id = {
     compactPromptText: 'Ringkas konteks percakapan saat ini secara padat agar kita bisa melanjutkan dengan rapi.',
     compactNoConversation: 'Belum ada percakapan aktif untuk diringkas.',
     draftErrorDismiss: 'Tutup pesan error',
+    expandComposer: 'Perluas',
+    collapseComposer: 'Perkecil',
+    expandComposerAria: 'Perluas kolom input',
+    collapseComposerAria: 'Perkecil kolom input',
   },
 
   modes: {

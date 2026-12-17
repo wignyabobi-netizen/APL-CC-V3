@@ -151,6 +151,10 @@ export const en: TranslationDictionary = {
     compactPromptText: 'Summarize the current conversation context concisely so we can continue cleanly.',
     compactNoConversation: 'There is no active conversation to compact yet.',
     draftErrorDismiss: 'Dismiss error message',
+    expandComposer: 'Expand',
+    collapseComposer: 'Collapse',
+    expandComposerAria: 'Expand input box',
+    collapseComposerAria: 'Collapse input box',
   },
 
   modes: {

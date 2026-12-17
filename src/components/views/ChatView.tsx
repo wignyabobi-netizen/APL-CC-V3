@@ -1,4 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   AlertTriangle,
@@ -8,6 +16,8 @@ import {
   CheckCircle2,
   FileCode2,
   Loader2,
+  Maximize2,
+  Minimize2,
   RotateCcw,
   ShieldAlert,
   Square,
@@ -16,6 +26,12 @@ import {
 import { useStudio } from '../../context/StudioContext';
 import { CLAUDE_CODE_MODES, SLASH_COMMANDS } from '../../data/mockStudioData';
 import { ChatMessage } from '../../types/studio';
+import {
+  clampSelectionRange,
+  COMPOSER_DEFAULT_LINE_HEIGHT,
+  computeComposerMetrics,
+  getComposerDraftKey,
+} from '../../utils/composerHelpers';
 import { ConnectionStatusDot } from '../ui/ConnectionStatusDot';
 import { MotionButton } from '../ui/MotionButton';
 import { StudioTooltip } from '../ui/StudioTooltip';
@@ -45,6 +61,9 @@ export const ChatView: React.FC = () => {
     respondToPermission,
     clearConversationContext,
     setConversationRequestedAgent,
+    subscribeComposerDrafts,
+    getComposerDraftsSnapshot,
+    setComposerDraft,
     setActiveTab,
     selectPermissionMode,
     testLocalBridge,
@@ -52,11 +71,34 @@ export const ChatView: React.FC = () => {
     showToast,
   } = useStudio();
 
-  const [input, setInput] = useState('');
+  const composerDrafts = useSyncExternalStore(
+    subscribeComposerDrafts,
+    getComposerDraftsSnapshot,
+    getComposerDraftsSnapshot
+  );
+  const draftKey = getComposerDraftKey(activeConversation?.id);
+  const input = composerDrafts[draftKey] ?? '';
+  const setInput = useCallback(
+    (value: string) => setComposerDraft(draftKey, value),
+    [draftKey, setComposerDraft]
+  );
+
+  const [expandedForKey, setExpandedForKey] = useState<string | null>(null);
+  const [composerOverflow, setComposerOverflow] = useState({
+    isOverflowing: false,
+    shouldScroll: false,
+  });
   const [draftAgentName, setDraftAgentName] = useState<string | null>(null);
   const [draftError, setDraftError] = useState<string | null>(null);
   const [isSubmittingDraft, setIsSubmittingDraft] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const restoreSelectionRafRef = useRef<number | null>(null);
+  const activeDraftKeyRef = useRef(draftKey);
+  activeDraftKeyRef.current = draftKey;
+  const isExpanded = expandedForKey === draftKey;
+  const prevExpandedRef = useRef(isExpanded);
+  const prevDraftKeyRef = useRef(draftKey);
 
   const isRunning = activeConversation?.runtimeStatus === 'running';
   const pendingPermission = activeConversation?.pendingPermission || null;
@@ -90,7 +132,193 @@ export const ChatView: React.FC = () => {
 
   useEffect(() => {
     setDraftError(null);
-  }, [activeConversation?.id]);
+    setExpandedForKey((prev) => (prev === draftKey ? prev : null));
+    if (restoreSelectionRafRef.current !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(restoreSelectionRafRef.current);
+      restoreSelectionRafRef.current = null;
+    }
+    return () => {
+      if (restoreSelectionRafRef.current !== null && typeof window !== 'undefined') {
+        window.cancelAnimationFrame(restoreSelectionRafRef.current);
+        restoreSelectionRafRef.current = null;
+      }
+    };
+  }, [draftKey]);
+
+  const syncComposerLayout = useCallback(
+    (animateHeight: boolean) => {
+      const el = textareaRef.current;
+      if (!el) return;
+
+      const computed =
+        typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+          ? window.getComputedStyle(el)
+          : null;
+      const parsedLineHeight = computed ? Number.parseFloat(computed.lineHeight) : Number.NaN;
+      const parsedPadTop = computed ? Number.parseFloat(computed.paddingTop) : Number.NaN;
+      const parsedPadBottom = computed ? Number.parseFloat(computed.paddingBottom) : Number.NaN;
+      const parsedBorderTop = computed ? Number.parseFloat(computed.borderTopWidth) : Number.NaN;
+      const parsedBorderBottom = computed
+        ? Number.parseFloat(computed.borderBottomWidth)
+        : Number.NaN;
+
+      const lineHeight =
+        Number.isFinite(parsedLineHeight) && parsedLineHeight > 0
+          ? parsedLineHeight
+          : COMPOSER_DEFAULT_LINE_HEIGHT;
+      const verticalPadding =
+        (Number.isFinite(parsedPadTop) ? parsedPadTop : 4) +
+        (Number.isFinite(parsedPadBottom) ? parsedPadBottom : 4);
+      const verticalBorder =
+        (Number.isFinite(parsedBorderTop) ? parsedBorderTop : 0) +
+        (Number.isFinite(parsedBorderBottom) ? parsedBorderBottom : 0);
+
+      const prevHeight = el.style.height;
+      const currentRenderedHeight = el.getBoundingClientRect().height;
+      const prevScrollTop = el.scrollTop;
+      const hadPreviousHeight = prevHeight.length > 0;
+
+      // Measure full text height without interrupting active height transitions
+      el.style.transition = 'none';
+      el.style.height = '0px';
+      const contentHeight = el.scrollHeight + verticalBorder;
+
+      const viewportHeight =
+        typeof window !== 'undefined'
+          ? window.visualViewport?.height || window.innerHeight || 800
+          : 800;
+
+      const nextMetrics = computeComposerMetrics({
+        contentHeight,
+        viewportHeight,
+        isExpanded,
+        lineHeight,
+        verticalPadding,
+        verticalBorder,
+      });
+
+      const nextHeightPx = `${nextMetrics.height}px`;
+      const startHeightPx =
+        currentRenderedHeight > 0 ? `${Math.round(currentRenderedHeight)}px` : prevHeight;
+      const shouldAnimate =
+        animateHeight &&
+        hadPreviousHeight &&
+        !prefersReducedMotion &&
+        startHeightPx !== nextHeightPx;
+
+      if (shouldAnimate) {
+        el.style.height = startHeightPx;
+        el.scrollTop = prevScrollTop;
+        void el.offsetHeight;
+        el.style.transition = '';
+        el.style.height = nextHeightPx;
+      } else {
+        el.style.height = nextHeightPx;
+        el.scrollTop = prevScrollTop;
+        el.style.transition = '';
+      }
+
+      setComposerOverflow((prev) =>
+        prev.isOverflowing === nextMetrics.isOverflowing &&
+        prev.shouldScroll === nextMetrics.shouldScroll
+          ? prev
+          : {
+              isOverflowing: nextMetrics.isOverflowing,
+              shouldScroll: nextMetrics.shouldScroll,
+            }
+      );
+    },
+    [isExpanded, prefersReducedMotion]
+  );
+
+  useLayoutEffect(() => {
+    const switchedSession = prevDraftKeyRef.current !== draftKey;
+    const toggledExpand = prevExpandedRef.current !== isExpanded;
+    prevDraftKeyRef.current = draftKey;
+    prevExpandedRef.current = isExpanded;
+    syncComposerLayout(toggledExpand && !switchedSession);
+  }, [draftKey, input, isExpanded, syncComposerLayout]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el || typeof window === 'undefined') return;
+
+    const onViewportResize = () => syncComposerLayout(false);
+    window.addEventListener('resize', onViewportResize);
+    window.visualViewport?.addEventListener('resize', onViewportResize);
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      let lastWidth = Math.round(el.getBoundingClientRect().width);
+      ro = new ResizeObserver((entries) => {
+        const nextWidth = Math.round(
+          entries[0]?.contentRect.width ?? el.getBoundingClientRect().width
+        );
+        if (nextWidth !== lastWidth) {
+          lastWidth = nextWidth;
+          syncComposerLayout(false);
+        }
+      });
+      ro.observe(el);
+    }
+
+    return () => {
+      window.removeEventListener('resize', onViewportResize);
+      window.visualViewport?.removeEventListener('resize', onViewportResize);
+      ro?.disconnect();
+    };
+  }, [syncComposerLayout]);
+
+  const handleToggleExpand = useCallback(() => {
+    const el = textareaRef.current;
+    const wasFocused = typeof document !== 'undefined' && document.activeElement === el;
+    const snapshot = el
+      ? clampSelectionRange(
+          el.value.length,
+          el.selectionStart,
+          el.selectionEnd,
+          el.selectionDirection ?? undefined
+        )
+      : null;
+    const nextExpanded = expandedForKey !== draftKey;
+
+    setExpandedForKey(nextExpanded ? draftKey : null);
+
+    if (el && snapshot) {
+      const capturedDraftKey = draftKey;
+      const restoreSelection = () => {
+        restoreSelectionRafRef.current = null;
+        if (activeDraftKeyRef.current !== capturedDraftKey) return;
+        const current = textareaRef.current;
+        if (!current) return;
+        const clamped = clampSelectionRange(
+          current.value.length,
+          snapshot.start,
+          snapshot.end,
+          snapshot.direction
+        );
+        if (wasFocused || nextExpanded) {
+          current.focus({ preventScroll: true });
+        }
+        try {
+          current.setSelectionRange(clamped.start, clamped.end, clamped.direction);
+        } catch {
+          // Ignore environments that restrict setSelectionRange on unfocused controls
+        }
+      };
+
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        if (restoreSelectionRafRef.current !== null) {
+          window.cancelAnimationFrame(restoreSelectionRafRef.current);
+        }
+        restoreSelectionRafRef.current = window.requestAnimationFrame(restoreSelection);
+      } else {
+        restoreSelection();
+      }
+    }
+  }, [draftKey, expandedForKey]);
+
+  const showExpandToggle = composerOverflow.isOverflowing || isExpanded;
 
   useEffect(() => {
     if (messages.length === 0 && !pendingPermission) {
@@ -103,57 +331,63 @@ export const ChatView: React.FC = () => {
     e?.preventDefault();
     const trimmed = input.trim();
     if (!trimmed || isRunning || isSubmittingDraft) return;
+    const targetDraftKey = draftKey;
+    const targetConversation = activeConversation;
+    const clearSubmittedDraft = () => {
+      setComposerDraft(targetDraftKey, '');
+      setExpandedForKey((prev) => (prev === targetDraftKey ? null : prev));
+    };
 
     if (trimmed.startsWith('/')) {
       const cmd = trimmed.split(/\s+/)[0].toLowerCase();
       if (cmd === '/clear') {
-        if (activeConversation) {
-          clearConversationContext(activeConversation.id);
+        if (targetConversation) {
+          clearConversationContext(targetConversation.id);
         } else {
           setDraftAgentName(null);
           setDraftError(null);
         }
-        setInput('');
+        clearSubmittedDraft();
         return;
       }
       if (cmd === '/plan') {
         selectPermissionMode('plan');
-        setInput('');
+        clearSubmittedDraft();
         return;
       }
       if (cmd === '/permissions' || cmd === '/memory') {
         setActiveTab('settings');
-        setInput('');
+        clearSubmittedDraft();
         return;
       }
       if (cmd === '/doctor') {
-        setInput('');
+        clearSubmittedDraft();
         await testLocalBridge();
         return;
       }
       if (cmd === '/model') {
         showToast(t.chat.modelSlashToast);
-        setInput('');
+        clearSubmittedDraft();
         return;
       }
       if (cmd === '/compact') {
         if (
-          !activeConversation ||
-          (activeConversation.messages.length === 0 && !activeConversation.claudeSessionId)
+          !targetConversation ||
+          (targetConversation.messages.length === 0 && !targetConversation.claudeSessionId)
         ) {
           showToast(t.chat.compactNoConversation);
-          setInput('');
+          clearSubmittedDraft();
           return;
         }
-        setInput('');
-        await sendPromptToClaude(activeConversation.id, t.chat.compactPromptText, {
-          overrideConv: activeConversation,
+        clearSubmittedDraft();
+        await sendPromptToClaude(targetConversation.id, t.chat.compactPromptText, {
+          overrideConv: targetConversation,
         });
         return;
       }
     }
 
-    if (!activeConversation) {
+    if (!targetConversation) {
       setIsSubmittingDraft(true);
       setDraftError(null);
       try {
@@ -161,7 +395,7 @@ export const ChatView: React.FC = () => {
           requestedAgentName: draftAgentName,
         });
         if (result.ok) {
-          setInput('');
+          clearSubmittedDraft();
           setDraftAgentName(null);
           setDraftError(null);
         } else if (result.error) {
@@ -173,9 +407,9 @@ export const ChatView: React.FC = () => {
       return;
     }
 
-    setInput('');
-    await sendPromptToClaude(activeConversation.id, trimmed, {
-      overrideConv: activeConversation,
+    clearSubmittedDraft();
+    await sendPromptToClaude(targetConversation.id, trimmed, {
+      overrideConv: targetConversation,
     });
   };
 
@@ -624,6 +858,7 @@ export const ChatView: React.FC = () => {
             className="rounded-xl bg-[#141418] border border-[#262630] focus-within:border-[#FF7A1A]/70 transition-colors duration-150 p-2.5"
           >
             <textarea
+              ref={textareaRef}
               rows={2}
               value={input}
               onChange={(e) => {
@@ -638,7 +873,11 @@ export const ChatView: React.FC = () => {
               }}
               placeholder={t.chat.inputPlaceholder}
               aria-label={t.chat.inputAria}
-              className="w-full bg-transparent text-sm text-[#F2F2F5] placeholder-[#6E6E7C] resize-none focus:outline-none px-1.5 py-1"
+              data-testid="chat-composer-textarea"
+              data-expanded={isExpanded ? 'true' : 'false'}
+              className={`block w-full bg-transparent text-sm leading-5 text-[#F2F2F5] placeholder-[#6E6E7C] resize-none focus:outline-none px-1.5 py-1 transition-[height] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none ${
+                composerOverflow.shouldScroll ? 'overflow-y-auto' : 'overflow-y-hidden'
+              }`}
             />
 
             <div className="pt-2 border-t border-[#262630]/80 flex items-center justify-between gap-2 flex-wrap">
@@ -693,7 +932,50 @@ export const ChatView: React.FC = () => {
                 )}
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 ml-auto">
+                <AnimatePresence initial={false}>
+                  {showExpandToggle && (
+                    <motion.div
+                      key="composer-expand-toggle"
+                      initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.94 }}
+                      animate={{ opacity: 1, scale: 1 }}
+                      exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.94 }}
+                      transition={{
+                        duration: prefersReducedMotion ? 0.01 : MOTION_DURATION.micro,
+                        ease: EASE_SETTLE,
+                      }}
+                      className="inline-flex shrink-0"
+                    >
+                      <StudioTooltip
+                        content={isExpanded ? t.chat.collapseComposerAria : t.chat.expandComposerAria}
+                        side="top"
+                      >
+                        <motion.button
+                          type="button"
+                          data-testid="chat-composer-expand-btn"
+                          whileTap={prefersReducedMotion ? undefined : { scale: 0.95 }}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={handleToggleExpand}
+                          aria-expanded={isExpanded}
+                          aria-label={
+                            isExpanded ? t.chat.collapseComposerAria : t.chat.expandComposerAria
+                          }
+                          className="px-2 py-1 rounded-md bg-[#1B1B22] hover:bg-[#23232C] border border-[#262630] hover:border-[#343444] text-[11px] font-medium text-[#9C9CA8] hover:text-[#F2F2F5] inline-flex items-center gap-1 transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer focus:outline-none focus-visible:ring-1 focus-visible:ring-[#FF7A1A]"
+                        >
+                          {isExpanded ? (
+                            <Minimize2 className="w-3 h-3 shrink-0" />
+                          ) : (
+                            <Maximize2 className="w-3 h-3 shrink-0" />
+                          )}
+                          <span>
+                            {isExpanded ? t.chat.collapseComposer : t.chat.expandComposer}
+                          </span>
+                        </motion.button>
+                      </StudioTooltip>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+
                 {messages.length > 0 && !isRunning && activeConversation && (
                   <StudioTooltip content={t.chat.clearContext} side="top">
                     <motion.button
